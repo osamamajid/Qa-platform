@@ -1,0 +1,249 @@
+"""SearchPipeline — the only class the web app imports.
+
+query → preprocess → BM25 top-N ∥ TF-IDF top-N (∥ dense top-N) → fusion → Siamese cosine
+      → feature vector per candidate → LightGBM LambdaMART → top-k RankedHit
+"""
+import hashlib
+import json
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from ai_engine.data import Row, hard_negatives
+from ai_engine.preprocessing import char_ngrams, detect_language, extract_keywords, lexical_tokens, semantic_text
+from ai_engine.ranking import FEATURES, LambdaMART
+from ai_engine.retrieval import BM25Index, DenseIndex, TfidfIndex, fuse
+from ai_engine.semantic import HashingSiamese, SbertSiamese
+
+
+@dataclass
+class IndexedQuestion:
+    id: int
+    title: str
+    body: str = ""
+    answer_text: str = ""
+    category: str = ""
+    tags: list[str] = field(default_factory=list)
+    language: str = ""
+    votes: int = 0
+    answer_count: int = 0
+    has_accepted: bool = False
+    group: str | None = None  # dataset duplicate label (training/evaluation only)
+
+
+@dataclass
+class RankedHit:
+    question_id: int
+    rank: int
+    retrieval_scores: dict
+    semantic_score: float
+    ranking_score: float
+
+
+@dataclass
+class SearchOutput:
+    query: str
+    language: str
+    total_candidates: int
+    results: list[RankedHit]
+    timings_ms: dict
+
+
+def grade(q: IndexedQuestion, c: IndexedQuestion) -> int:
+    """3 = same duplicate group, 2 = shares a tag, 1 = same category, 0 = unrelated."""
+    if q.group is not None and q.group == c.group:
+        return 3
+    if set(t.lower() for t in q.tags) & set(t.lower() for t in c.tags):
+        return 2
+    return 1 if q.category and q.category == c.category else 0
+
+
+def rows_to_questions(rows: list[Row]) -> list[IndexedQuestion]:
+    return [IndexedQuestion(i, r.question_title, r.question_body, r.answer_text, r.category, r.tags,
+                            r.language, answer_count=1 if r.answer_text else 0,
+                            has_accepted=bool(r.answer_text), group=r.duplicate_group)
+            for i, r in enumerate(rows)]
+
+
+class SearchPipeline:
+    def __init__(self, encoder, ranker: LambdaMART | None, candidate_limit: int = 50, use_dense: bool = True,
+                 version: str = "untrained"):
+        self.encoder, self.ranker = encoder, ranker
+        self.candidate_limit, self.use_dense, self.version = candidate_limit, use_dense, version
+        self.encoder.version = version
+        self.ctr: dict[int, float] = {}
+        self.index([])
+
+    # ------------------------------------------------------------------ indexing
+    def index(self, questions: list[IndexedQuestion], embeddings: dict[int, np.ndarray] | None = None):
+        self.qs = list(questions)
+        self.pos = {q.id: i for i, q in enumerate(self.qs)}
+        docs = [f"{q.title} {q.body}".strip() for q in self.qs]
+        self.bm25 = BM25Index(docs)
+        self.tfidf = TfidfIndex(docs)
+        self.tf_ans = TfidfIndex([q.answer_text for q in self.qs])
+        t0 = time.perf_counter()
+        if embeddings is not None and all(q.id in embeddings for q in self.qs):
+            E = np.stack([embeddings[q.id] for q in self.qs]) if self.qs else np.zeros((0, 1), np.float32)
+        else:
+            E = self.encoder.encode([semantic_text(d) for d in docs])
+        self.embed_ms = (time.perf_counter() - t0) * 1000
+        self.dense = DenseIndex(E)
+        self._tok = [set(lexical_tokens(d)) for d in docs]
+        self._chr = [char_ngrams(q.title) for q in self.qs]
+        self._df = Counter(t for s in self._tok for t in s)
+        return self
+
+    def embeddings(self) -> dict[int, np.ndarray]:
+        return {q.id: self.dense.E[i] for i, q in enumerate(self.qs)}
+
+    @property
+    def size(self) -> int:
+        return len(self.qs)
+
+    # ------------------------------------------------------------------ features
+    def _candidates(self, query, qvec, exclude, limit):
+        n = self.size
+        k = min(n, limit + len(exclude))
+        lists = [self.bm25.search(query, k), self.tfidf.search(query, k)]
+        if self.use_dense:
+            lists.append(self.dense.search(qvec, k))
+        lists = [[h for h in l if self.qs[h.doc_idx].id not in exclude] for l in lists]
+        return fuse(lists, limit=limit)
+
+    def features(self, query: str, exclude_ids: set | None = None, limit: int | None = None):
+        exclude = exclude_ids or set()
+        limit = limit or self.candidate_limit
+        qvec = self.encoder.encode([semantic_text(query)])[0] if self.size else None
+        cands = self._candidates(query, qvec, exclude, limit) if self.size else []
+        if not cands:
+            return np.zeros((0, len(FEATURES))), []
+        idx = np.array([c.doc_idx for c in cands])
+        bm = self.bm25.scores(query)
+        tw, tc = self.tfidf.parts(query)
+        ans = self.tf_ans.scores(query)
+        dense_all = self.dense.scores(qvec)
+        sia = dense_all[idx]
+        sia_rank = np.argsort(np.argsort(-sia)) + 1
+        qtok, qchr = set(lexical_tokens(query)), char_ngrams(query)
+        qkw = extract_keywords(query, 5, self._df, self.size)
+        qlang, qnorm = detect_language(query), " ".join(lexical_tokens(query))
+        top_cats = Counter(self.qs[c.doc_idx].category for c in sorted(
+            cands, key=lambda c: c.ranks.get("bm25", 99))[:5])
+        pseudo_cat = top_cats.most_common(1)[0][0] if top_cats else ""
+        miss = limit + 1
+        rows = []
+        for j, c in enumerate(cands):
+            d, q = c.doc_idx, self.qs[c.doc_idx]
+            ct, cc = self._tok[d], self._chr[d]
+            rows.append([
+                bm[d], c.ranks.get("bm25", miss), tw[d] * .5 + tc[d] * .5, c.ranks.get("tfidf", miss),
+                dense_all[d], c.ranks.get("dense", miss), c.fused,
+                float("bm25" in c.ranks and "tfidf" in c.ranks),
+                sia[j], sia_rank[j], tw[d], tc[d], ans[d],
+                len(qtok & ct) / max(1, len(qtok | ct)), len(qchr & cc) / max(1, len(qchr | cc)),
+                sum(k in ct for k in qkw) / max(1, len(qkw)), len(qtok),
+                min(len(qtok), len(ct)) / max(1, len(qtok), len(ct)),
+                float(qlang == (q.language or detect_language(q.title)) or qlang == "mixed"),
+                float(q.category == pseudo_cat),
+                sum(1 for t in q.tags if " ".join(lexical_tokens(t)) and " ".join(lexical_tokens(t)) in qnorm),
+                q.answer_count, float(q.has_accepted), q.votes, self.ctr.get(q.id, 0.0),
+            ])
+        return np.asarray(rows, dtype=float), cands
+
+    # ------------------------------------------------------------------ search
+    def search(self, query: str, top_k: int = 10, exclude_ids: set | None = None, stage: str = "full",
+               candidate_limit: int | None = None) -> SearchOutput:
+        t0 = time.perf_counter()
+        limit = candidate_limit or self.candidate_limit
+        exclude = exclude_ids or set()
+        if stage in ("bm25", "tfidf", "siamese_only"):  # experiments A, B, D: single method over full corpus
+            if not self.size:
+                return SearchOutput(query, detect_language(query), 0, [], {})
+            s = {"bm25": lambda: self.bm25.scores(query), "tfidf": lambda: self.tfidf.scores(query),
+                 "siamese_only": lambda: self.dense.scores(self.encoder.encode([semantic_text(query)])[0])}[stage]()
+            order = [i for i in np.argsort(-s, kind="stable") if self.qs[i].id not in exclude][:top_k]
+            hits = [RankedHit(self.qs[i].id, r + 1, {stage: float(s[i])}, float(s[i]) if stage == "siamese_only" else 0.0,
+                              float(s[i])) for r, i in enumerate(order)]
+            return SearchOutput(query, detect_language(query), len(order), hits,
+                                {"total": (time.perf_counter() - t0) * 1000})
+        X, cands = self.features(query, exclude, limit)
+        t1 = time.perf_counter()
+        if not cands:
+            return SearchOutput(query, detect_language(query), 0, [], {"total": (t1 - t0) * 1000})
+        if stage == "lexical":
+            score = np.array([c.fused for c in cands])
+        elif stage == "lexical+siamese":
+            score = X[:, FEATURES.index("siamese")]
+        elif self.ranker is None or len(cands) < 2:
+            score = X[:, FEATURES.index("siamese")] + X[:, FEATURES.index("rrf")]
+        else:
+            score = self.ranker.predict(X)
+        t2 = time.perf_counter()
+        order = np.argsort(-score, kind="stable")[:top_k]
+        hits = [RankedHit(self.qs[cands[o].doc_idx].id, r + 1, dict(cands[o].scores),
+                          float(X[o, FEATURES.index("siamese")]), float(score[o])) for r, o in enumerate(order)]
+        return SearchOutput(query, detect_language(query), len(cands), hits,
+                            {"features": (t1 - t0) * 1000, "ranking": (t2 - t1) * 1000,
+                             "total": (time.perf_counter() - t0) * 1000})
+
+    # ------------------------------------------------------------------ training
+    @classmethod
+    def train(cls, rows: list[Row], siamese_ids: list[int], ranker_ids: list[int], siamese_epochs: int = 20,
+              backend: str = "hashing", sbert_model: str | None = None, ranker_params: dict | None = None,
+              candidate_limit: int = 50, use_dense: bool = True, verbose: bool = False) -> "SearchPipeline":
+        """Siamese is trained on `siamese_ids`; LambdaMART on queries from the disjoint `ranker_ids`
+        so its siamese feature is out-of-sample (no leakage). The whole dataset is indexed."""
+        questions = rows_to_questions(rows)
+        texts = [rows[i].question_title for i in siamese_ids]
+        sub_bm = BM25Index(texts)
+        local = [Row(str(k), t, duplicate_group=rows[i].duplicate_group) for k, (i, t) in enumerate(zip(siamese_ids, texts))]
+        negs = hard_negatives(local, sub_bm, n=3)
+        enc = HashingSiamese() if backend == "hashing" else SbertSiamese(sbert_model)
+        enc.fit(texts, [rows[i].duplicate_group for i in siamese_ids], epochs=siamese_epochs,
+                hard_negatives=negs, verbose=verbose)
+        p = cls(enc, None, candidate_limit, use_dense)
+        p.index(questions)
+        X, y, g = p.training_matrix(ranker_ids)
+        p.ranker = LambdaMART(**(ranker_params or {})).fit(X, y, g)
+        p.version = p.encoder.version = time.strftime("%Y%m%d-%H%M%S")
+        return p
+
+    def training_matrix(self, query_ids: list[int]):
+        X, y, groups = [], [], []
+        for qi in query_ids:
+            q = self.qs[self.pos[qi]]
+            feats, cands = self.features(q.title, {q.id})
+            if not cands:
+                continue
+            X.append(feats)
+            y += [grade(q, self.qs[c.doc_idx]) for c in cands]
+            groups.append(len(cands))
+        return np.vstack(X), np.array(y), groups
+
+    # ------------------------------------------------------------------ persistence
+    def save(self, d, metrics: dict | None = None) -> str:
+        d = Path(d)
+        d.mkdir(parents=True, exist_ok=True)
+        self.encoder.save(d)
+        self.ranker.save(d)
+        h = hashlib.sha256()
+        for f in sorted(d.glob("*.pt")) + sorted(d.glob("*.txt")):
+            h.update(f.read_bytes())
+        meta = {"version": self.version, "checksum": h.hexdigest()[:12], "backend": self.encoder.kind,
+                "features": FEATURES, "candidate_limit": self.candidate_limit, "use_dense": self.use_dense,
+                "metrics": metrics or {}}
+        (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return self.version
+
+    @classmethod
+    def load(cls, d) -> "SearchPipeline":
+        d = Path(d)
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        if meta["features"] != FEATURES:
+            raise RuntimeError("Model bundle was trained with a different feature set; retrain it")
+        enc = HashingSiamese.load(d) if meta["backend"] == "hashing" else SbertSiamese.load(d)
+        return cls(enc, LambdaMART.load(d), meta["candidate_limit"], meta["use_dense"], meta["version"])

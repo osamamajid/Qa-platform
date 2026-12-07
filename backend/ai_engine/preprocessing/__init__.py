@@ -1,0 +1,79 @@
+"""Multilingual (Arabic/English) preprocessing.
+
+Two separate configurations, as required:
+- lexical_tokens(): for BM25/TF-IDF — normalized, stopwords removed, light Arabic stemming.
+- semantic_text():  for the Siamese encoder — normalized only, stopwords KEPT.
+"""
+import math
+import re
+import unicodedata
+from collections import Counter
+
+_DIACRITICS = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭـ]")  # tashkeel + tatweel
+_NON_WORD = re.compile(r"[^\w\s]", re.UNICODE)
+_AR = re.compile(r"[؀-ۿ]")
+_LATIN = re.compile(r"[A-Za-z]")
+
+STOPWORDS = frozenset("""
+في من الي على عن مع هل ما ماذا كيف لماذا متي اين هو هي هم انا انت هذا هذه ذلك تلك التي الذي
+الذين او ثم قد لا لم لن ان كان يكون بعد قبل عند كل اي احد بين حتي اذا لكن رغم ايضا شنو منو شلون
+اريد ابي استطيع اقدر يمكن ممكن طريقه افضل كيفيه عمل اعمل
+the a an to of in on for is are how what why do does with my and or can i from by be it this that
+""".split())
+
+
+def normalize(text: str) -> str:
+    """Unicode NFKC, lowercase, remove diacritics/tatweel, unify alef/ya/ta-marbuta/hamza seats."""
+    t = unicodedata.normalize("NFKC", text or "").lower()
+    t = _DIACRITICS.sub("", t)
+    t = re.sub("[إأآٱ]", "ا", t)
+    t = t.replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي")
+    t = _NON_WORD.sub(" ", t).replace("_", " ")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _stem(tok: str) -> str:
+    if not _AR.match(tok):
+        return tok
+    for p in ("وال", "بال", "كال", "فال", "لل", "ال"):
+        if tok.startswith(p) and len(tok) - len(p) >= 3:
+            tok = tok[len(p):]
+            break
+    for s in ("ات", "ين", "ون", "ها", "ه"):
+        if tok.endswith(s) and len(tok) - len(s) >= 3:
+            tok = tok[: -len(s)]
+            break
+    return tok
+
+
+def lexical_tokens(text: str) -> list[str]:
+    return [_stem(w) for w in normalize(text).split() if w not in STOPWORDS and len(w) > 1]
+
+
+def semantic_text(text: str) -> str:
+    return normalize(text)
+
+
+def char_ngrams(text: str, n: int = 3) -> set[str]:
+    out = set()
+    for w in normalize(text).split():
+        w = f"<{w}>"
+        out.update(w[i:i + n] for i in range(max(1, len(w) - n + 1)))
+    return out
+
+
+def detect_language(text: str) -> str:
+    ar, la = len(_AR.findall(text)), len(_LATIN.findall(text))
+    if ar + la == 0:
+        return "en"
+    r = ar / (ar + la)
+    return "ar" if r > 0.7 else "en" if r < 0.3 else "mixed"
+
+
+def extract_keywords(text: str, k: int = 5, df: dict[str, int] | None = None, n_docs: int = 1) -> list[str]:
+    """Top-k tokens by tf * idf (idf from corpus df when given; otherwise Latin/long tokens favoured)."""
+    tf = Counter(lexical_tokens(text))
+    def score(t):
+        idf = math.log((n_docs + 1) / (df.get(t, 0) + 1)) + 1 if df else (2.0 if _LATIN.match(t) else 1.0)
+        return tf[t] * idf + len(t) * 1e-3
+    return sorted(tf, key=score, reverse=True)[:k]
