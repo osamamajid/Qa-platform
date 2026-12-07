@@ -259,3 +259,14 @@ def delete_tag(tid: int, db: Session = Depends(get_db), _: User = Depends(staff)
 def audit(db: Session = Depends(get_db), _: User = Depends(admin_only)):
     return [{"id": a.id, "user_id": a.user_id, "action": a.action, "target": a.target,
              "created_at": a.created_at.isoformat()} for a in db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(200))]
+
+
+@router.get("/research")
+def research(_: User = Depends(staff)):
+    """Latest offline experiment results written by scripts/evaluate.py (None if never run)."""
+    import json
+    p = Path(__file__).resolve().parents[4] / "data/evaluation/results.json"
+    if not p.exists():
+        return None
+    r = json.loads(p.read_text(encoding="utf-8"))
+    return {"summary": r["summary"], "by_language": r["by_language"], "performance": r["performance"]}
