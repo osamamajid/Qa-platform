@@ -194,7 +194,8 @@ class SearchPipeline:
     @classmethod
     def train(cls, rows: list[Row], siamese_ids: list[int], ranker_ids: list[int], siamese_epochs: int = 20,
               backend: str = "hashing", sbert_model: str | None = None, ranker_params: dict | None = None,
-              candidate_limit: int = 50, use_dense: bool = True, verbose: bool = False) -> "SearchPipeline":
+              candidate_limit: int = 50, use_dense: bool = True, verbose: bool = False,
+              include_self: bool | float = 1 / 3) -> "SearchPipeline":
         """Siamese is trained on `siamese_ids`; LambdaMART on queries from the disjoint `ranker_ids`
         so its siamese feature is out-of-sample (no leakage). The whole dataset is indexed."""
         questions = rows_to_questions(rows)
@@ -207,16 +208,20 @@ class SearchPipeline:
                 hard_negatives=negs, verbose=verbose)
         p = cls(enc, None, candidate_limit, use_dense)
         p.index(questions)
-        X, y, g = p.training_matrix(ranker_ids)
+        X, y, g = p.training_matrix(ranker_ids, include_self)
         p.ranker = LambdaMART(**(ranker_params or {})).fit(X, y, g)
         p.version = p.encoder.version = time.strftime("%Y%m%d-%H%M%S")
         return p
 
-    def training_matrix(self, query_ids: list[int]):
+    def training_matrix(self, query_ids: list[int], include_self: bool | float = True):
+        """include_self: keep the query's own question as a grade-3 candidate so the ranker sees
+        what an exact/near-exact match looks like (users often search for a question that exists)."""
         X, y, groups = [], [], []
-        for qi in query_ids:
+        every = 0 if not include_self else (1 if include_self is True else max(1, round(1 / include_self)))
+        for n, qi in enumerate(query_ids):
             q = self.qs[self.pos[qi]]
-            feats, cands = self.features(q.title, {q.id})
+            keep_self = every and n % every == 0
+            feats, cands = self.features(q.title, None if keep_self else {q.id})
             if not cands:
                 continue
             X.append(feats)

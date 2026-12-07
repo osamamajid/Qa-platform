@@ -85,3 +85,25 @@ def test_results_are_ranked_and_scored(trained):
     s = [h.ranking_score for h in out.results]
     assert s == sorted(s, reverse=True)
     assert all(-1.0001 <= h.semantic_score <= 1.0001 for h in out.results)
+
+
+def test_exact_existing_question_ranks_first(trained):
+    rows, p, _, _ = trained
+    misses = []
+    for i in range(0, len(rows), 9):
+        top = p.search(rows[i].question_title, top_k=3).results
+        if top[0].question_id != i:
+            misses.append(rows[i].question_title)
+    assert not misses, misses
+
+
+def test_monotone_more_similarity_never_lowers_score(trained):
+    from ai_engine.ranking import FEATURES, MONOTONE
+    _, p, _, _ = trained
+    X, _ = p.features("كيف احمي السيرفر من هجمات DDoS")
+    base = p.ranker.predict(X)
+    for f, sign in MONOTONE.items():
+        X2 = X.copy()
+        k = FEATURES.index(f)
+        X2[:, k] = X2[:, k] + (1.0 if sign > 0 else -1.0)
+        assert (p.ranker.predict(X2) >= base - 1e-9).all(), f

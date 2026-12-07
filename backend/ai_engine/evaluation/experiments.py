@@ -79,7 +79,7 @@ def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, 
         tests = [(qi, *p.features(p.qs[qi].title, {qi})) for qi in test]
         for name, drop in [("(all features)", [])] + list(ABLATION_GROUPS.items()):
             keep = [i for i, n in enumerate(FEATURES) if n not in drop]
-            m = LambdaMART().fit(Xtr[:, keep], ytr, gtr)
+            m = LambdaMART().fit(Xtr[:, keep], ytr, gtr, feature_names=[FEATURES[i] for i in keep])
             for qi, X, cands in tests:
                 q = p.qs[qi]
                 order = np.argsort(-m.predict(X[:, keep]), kind="stable")

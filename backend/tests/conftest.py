@@ -42,8 +42,11 @@ def migrated_db(db_url):
 @pytest.fixture(scope="session")
 def settings(migrated_db, tmp_path_factory):
     from app.core.config import Settings
+    from scripts.train import train_bundle
+    model_dir = tmp_path_factory.mktemp("models")
+    train_bundle(str(ROOT.parent / "data/raw/demo_topics.json"), str(model_dir), log=lambda *_: None)
     return Settings(database_url=migrated_db, redis_url=REDIS_URL, jwt_secret="test-secret-" + "x" * 32,
-                    model_dir=str(tmp_path_factory.mktemp("models")), environment="test",
+                    model_dir=str(model_dir), environment="test",
                     search_rate_limit_per_minute=30, cookie_secure=False)
 
 

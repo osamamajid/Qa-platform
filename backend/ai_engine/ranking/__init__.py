@@ -11,7 +11,16 @@ FEATURES = [
     "category_match", "tag_overlap", "answer_count", "has_accepted", "votes", "historical_ctr",
 ]
 
-DEFAULT_PARAMS = dict(objective="lambdarank", n_estimators=300, learning_rate=0.05, num_leaves=15,
+# Domain prior: more similarity must never lower relevance (+1); a worse retrieval rank never raises it (-1).
+# Without this, trees trained with the query's own question excluded put exact matches at the bottom
+# (they never saw such extreme feature values and extrapolated from hard negatives).
+MONOTONE = {"bm25": 1, "bm25_rank": -1, "tfidf": 1, "tfidf_rank": -1, "dense": 1, "dense_rank": -1, "rrf": 1,
+            "in_both_lexical": 1, "siamese": 1, "siamese_rank": -1, "title_word_cos": 1, "title_char_cos": 1,
+            "answer_sim": 1, "word_jaccard": 1, "char3_jaccard": 1, "keyword_match": 1, "tag_overlap": 1,
+            "has_accepted": 1, "historical_ctr": 1, "category_match": 1, "lang_match": 1}
+
+DEFAULT_PARAMS = dict(monotone_constraints=[MONOTONE.get(f, 0) for f in FEATURES],
+                      monotone_constraints_method="advanced",objective="lambdarank", n_estimators=300, learning_rate=0.05, num_leaves=15,
                       min_child_samples=5, subsample=0.9, subsample_freq=1, colsample_bytree=0.9,
                       label_gain=[0, 1, 3, 7], lambdarank_truncation_level=20, random_state=0, verbose=-1)
 
@@ -21,9 +30,12 @@ class LambdaMART:
         self.params = {**DEFAULT_PARAMS, **params}
         self.booster: lgb.Booster | None = None
 
-    def fit(self, X, y, groups, eval_set=None):
+    def fit(self, X, y, groups, eval_set=None, feature_names: list[str] | None = None):
         """X: (n_pairs, n_features); y: grades 0-3; groups: candidates per query (in order)."""
-        m = lgb.LGBMRanker(**self.params)
+        params = dict(self.params)
+        if feature_names is not None:  # ablation on a feature subset: keep constraints aligned
+            params["monotone_constraints"] = [MONOTONE.get(f, 0) for f in feature_names]
+        m = lgb.LGBMRanker(**params)
         kw = {}
         if eval_set:
             Xv, yv, gv = eval_set

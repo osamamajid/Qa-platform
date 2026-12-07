@@ -26,6 +26,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="QA Hybrid Search API", version="1.0.0", lifespan=lifespan,
                   docs_url="/api/docs", openapi_url="/api/openapi.json")
+    @app.middleware("http")
+    async def security_headers(request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return resp
+
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=True,
                        allow_methods=["GET", "POST", "PUT", "DELETE"],
                        allow_headers=["Content-Type", "X-CSRF-Token"])
@@ -35,12 +43,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _include_routers(app: FastAPI) -> None:
-    from app.api.v1 import health
-    app.include_router(health.router, prefix="/api/v1")
+    from app.api.v1 import admin, auth, community, health, questions, search
+    for r in (health, auth, questions, community, search, admin):
+        app.include_router(r.router, prefix="/api/v1")
 
 
 def _startup_hook(app: FastAPI) -> None:
-    pass
+    from app.services.search_service import SearchService
+    app.state.search = SearchService(app.state.SessionLocal, app.state.redis, app.state.settings)
+    try:
+        app.state.search.load_active()
+    except Exception:
+        logging.getLogger("app").exception("search model failed to load; search returns 503 until fixed")
 
 
 app = None
