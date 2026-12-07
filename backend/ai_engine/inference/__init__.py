@@ -15,7 +15,7 @@ import numpy as np
 from ai_engine.data import Row, hard_negatives
 from ai_engine.preprocessing import char_ngrams, detect_language, extract_keywords, lexical_tokens, semantic_text
 from ai_engine.ranking import FEATURES, LambdaMART
-from ai_engine.retrieval import BM25Index, DenseIndex, TfidfIndex, fuse
+from ai_engine.retrieval import BM25Index, DenseIndex, Hit, TfidfIndex, fuse
 from ai_engine.semantic import HashingSiamese, SbertSiamese
 
 
@@ -50,6 +50,7 @@ class SearchOutput:
     total_candidates: int
     results: list[RankedHit]
     timings_ms: dict
+    low_confidence: bool = False   # no word/char overlap with any question: results may be unrelated
 
 
 def grade(q: IndexedQuestion, c: IndexedQuestion) -> int:
@@ -105,20 +106,33 @@ class SearchPipeline:
         return len(self.qs)
 
     # ------------------------------------------------------------------ features
-    def _candidates(self, query, qvec, exclude, limit):
+    LOW_CONF_TFIDF = 0.11  # below this max TF-IDF, with no BM25 hit, the query has no lexical evidence
+
+    def _candidates(self, query, qvec, exclude, limit, restrict: set | None = None):
         n = self.size
-        k = min(n, limit + len(exclude))
+        k = n if restrict is not None else min(n, limit + len(exclude))
         lists = [self.bm25.search(query, k), self.tfidf.search(query, k)]
         if self.use_dense:
             lists.append(self.dense.search(qvec, k))
-        lists = [[h for h in l if self.qs[h.doc_idx].id not in exclude] for l in lists]
+        keep = lambda h: self.qs[h.doc_idx].id not in exclude and (restrict is None or self.qs[h.doc_idx].id in restrict)  # noqa: E731
+        lists = [[Hit(h.doc_idx, h.score, r + 1, h.source) for r, h in enumerate(x for x in l if keep(x))] for l in lists]
         return fuse(lists, limit=limit)
 
-    def features(self, query: str, exclude_ids: set | None = None, limit: int | None = None):
+    def has_lexical_evidence(self, query: str, exclude: set | None = None) -> bool:
+        if not self.size:
+            return False
+        bm, tf = self.bm25.scores(query).copy(), self.tfidf.scores(query).copy()
+        for qid in exclude or ():
+            if qid in self.pos:
+                bm[self.pos[qid]] = tf[self.pos[qid]] = 0
+        return bool(bm.max() > 0 or tf.max() >= self.LOW_CONF_TFIDF)
+
+    def features(self, query: str, exclude_ids: set | None = None, limit: int | None = None,
+                 restrict_ids: set | None = None, query_language: str | None = None):
         exclude = exclude_ids or set()
         limit = limit or self.candidate_limit
         qvec = self.encoder.encode([semantic_text(query)])[0] if self.size else None
-        cands = self._candidates(query, qvec, exclude, limit) if self.size else []
+        cands = self._candidates(query, qvec, exclude, limit, restrict_ids) if self.size else []
         if not cands:
             return np.zeros((0, len(FEATURES))), []
         idx = np.array([c.doc_idx for c in cands])
@@ -130,7 +144,7 @@ class SearchPipeline:
         sia_rank = np.argsort(np.argsort(-sia)) + 1
         qtok, qchr = set(lexical_tokens(query)), char_ngrams(query)
         qkw = extract_keywords(query, 5, self._df, self.size)
-        qlang, qnorm = detect_language(query), " ".join(lexical_tokens(query))
+        qlang, qnorm = query_language or detect_language(query), " ".join(lexical_tokens(query))
         top_cats = Counter(self.qs[c.doc_idx].category for c in sorted(
             cands, key=lambda c: c.ranks.get("bm25", 99))[:5])
         pseudo_cat = top_cats.most_common(1)[0][0] if top_cats else ""
@@ -156,7 +170,8 @@ class SearchPipeline:
 
     # ------------------------------------------------------------------ search
     def search(self, query: str, top_k: int = 10, exclude_ids: set | None = None, stage: str = "full",
-               candidate_limit: int | None = None) -> SearchOutput:
+               candidate_limit: int | None = None, restrict_ids: set | None = None,
+               query_language: str | None = None) -> SearchOutput:
         t0 = time.perf_counter()
         limit = candidate_limit or self.candidate_limit
         exclude = exclude_ids or set()
@@ -170,10 +185,11 @@ class SearchPipeline:
                               float(s[i])) for r, i in enumerate(order)]
             return SearchOutput(query, detect_language(query), len(order), hits,
                                 {"total": (time.perf_counter() - t0) * 1000})
-        X, cands = self.features(query, exclude, limit)
+        X, cands = self.features(query, exclude, limit, restrict_ids, query_language)
         t1 = time.perf_counter()
+        lang = query_language or detect_language(query)
         if not cands:
-            return SearchOutput(query, detect_language(query), 0, [], {"total": (t1 - t0) * 1000})
+            return SearchOutput(query, lang, 0, [], {"total": (t1 - t0) * 1000}, True)
         if stage == "lexical":
             score = np.array([c.fused for c in cands])
         elif stage == "lexical+siamese":
@@ -186,9 +202,10 @@ class SearchPipeline:
         order = np.argsort(-score, kind="stable")[:top_k]
         hits = [RankedHit(self.qs[cands[o].doc_idx].id, r + 1, dict(cands[o].scores),
                           float(X[o, FEATURES.index("siamese")]), float(score[o])) for r, o in enumerate(order)]
-        return SearchOutput(query, detect_language(query), len(cands), hits,
+        return SearchOutput(query, lang, len(cands), hits,
                             {"features": (t1 - t0) * 1000, "ranking": (t2 - t1) * 1000,
-                             "total": (time.perf_counter() - t0) * 1000})
+                             "total": (time.perf_counter() - t0) * 1000},
+                            not self.has_lexical_evidence(query, exclude))
 
     # ------------------------------------------------------------------ training
     @classmethod

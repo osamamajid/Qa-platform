@@ -56,6 +56,8 @@ def read_notification(nid: int, db: Session = Depends(get_db), user: User = Depe
 
 @router.post("/reports", status_code=201, dependencies=[Depends(_write)])
 def report(data: ReportIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    if not (db.get(Question, data.question_id) if data.question_id else db.get(Answer, data.answer_id)):
+        raise AppError("not_found", "Reported post not found", 404)
     db.add(Report(user_id=user.id, question_id=data.question_id, answer_id=data.answer_id, reason=data.reason))
     return {"ok": True}
 

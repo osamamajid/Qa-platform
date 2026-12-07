@@ -85,6 +85,7 @@ function Models() {
     onSuccess: (r) => setMsg({ kind: "info", text: `استُورد ${r.imported_questions} سؤالاً وأعيدت الفهرسة.` }),
     onError: (e: ApiError) => setMsg({ kind: "error", text: e.message }),
   });
+  const jobs = useQuery({ queryKey: ["admin", "jobs"], queryFn: () => api<{ id: string; kind: string; target: string | null; status: string; error: string | null; started_at: number }[]>("/admin/jobs"), refetchInterval: 3000 });
   const rows = research.data ? Object.entries(research.data.summary) : [];
   return (
     <div className="space-y-8">
@@ -94,6 +95,22 @@ function Models() {
         <Button variant="quiet" onClick={() => fileRef.current?.click()}>استورد بيانات (CSV / JSON / JSONL)</Button>
         <input ref={fileRef} type="file" accept=".csv,.json,.jsonl" hidden onChange={(e) => e.target.files?.[0] && upload.mutate(e.target.files[0])} />
       </div>
+      {!!jobs.data?.length && (
+        <section aria-label="المهام">
+          <h3 className="mb-2 font-semibold">آخر المهام</h3>
+          <ul className="divide-y divide-line rounded border border-line bg-white text-sm">
+            {jobs.data.slice(0, 5).map((j) => (
+              <li key={j.id} className="flex flex-wrap items-center gap-3 px-4 py-2">
+                <span className={`rounded-sm px-2 py-0.5 text-xs ${j.status === "done" ? "bg-accepted-wash text-accepted" : j.status === "failed" ? "bg-danger/10 text-danger" : "bg-amber-wash text-amber"}`}>
+                  {{ running: "قيد التنفيذ", done: "اكتملت", failed: "فشلت" }[j.status] ?? j.status}</span>
+                <span>{j.kind === "train" ? "تدريب نموذج" : "تقييم"}</span>
+                {j.target && <span className="font-mono text-xs" dir="ltr">{j.target}</span>}
+                {j.error && <span className="w-full font-mono text-xs text-danger" dir="ltr">{j.error}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <table className="w-full text-sm">
         <thead className="border-b-2 border-ink text-start"><tr><th className="py-2 text-start">الإصدار</th><th className="text-start">النوع</th><th className="text-start">الحالة</th><th className="text-start">التقييم</th><th /></tr></thead>
         <tbody className="divide-y divide-line">
@@ -107,7 +124,7 @@ function Models() {
                 <td className="font-mono text-xs" dir="ltr">{ev?.["NDCG@10"] != null ? `held-out NDCG@10 ${Number(ev["NDCG@10"]).toFixed(3)} · MRR ${Number(ev.MRR).toFixed(3)}` : "no held-out eval"}</td>
                 <td className="space-x-2 space-x-reverse text-end">
                   <Button variant="quiet" onClick={() => act.mutate({ id: m.id, op: "evaluate" })}>قيّم</Button>
-                  {m.status !== "active" && <Button onClick={() => confirm(`تفعيل ${m.model_version} للبحث الحي؟`) && act.mutate({ id: m.id, op: "activate" })}>فعّل</Button>}
+                  {m.status !== "active" && ev?.["NDCG@10"] != null && <Button onClick={() => confirm(`تفعيل ${m.model_version} للبحث الحي؟`) && act.mutate({ id: m.id, op: "activate" })}>فعّل</Button>}
                 </td>
               </tr>
             );

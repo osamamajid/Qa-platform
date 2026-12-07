@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.core.security import decode_token
 from app.database.session import get_db
-from app.models import Role, User
+from app.models import RevokedToken, Role, User
 
 UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -30,7 +30,7 @@ def _resolve(request: Request, db: Session, check_csrf: bool) -> User | None:
         return None
     st = request.app.state
     claims = decode_token(token, st.settings.jwt_secret)
-    if not claims or st.redis.exists(f"revoked:{claims['jti']}"):
+    if not claims or db.get(RevokedToken, claims["jti"]):
         return None
     if check_csrf and from_cookie and request.method in UNSAFE:
         sent, cookie = request.headers.get("X-CSRF-Token", ""), request.cookies.get("csrf_token", "")
@@ -39,7 +39,7 @@ def _resolve(request: Request, db: Session, check_csrf: bool) -> User | None:
     user = db.get(User, int(claims["sub"]))
     if not user or not user.is_active:
         return None
-    if user.tokens_valid_after and claims.get("iat", 0) < int(user.tokens_valid_after.timestamp()):
+    if claims.get("tv", 0) != user.token_version:
         return None  # issued before a password reset
     request.state.token_claims = claims
     return user
@@ -61,6 +61,21 @@ def require_role(*roles: Role):
 
 def is_staff(user: User | None) -> bool:
     return bool(user and user.role in (Role.moderator, Role.admin))
+
+
+def enforce_rate(request: Request, db: Session, bucket: str, limit: int) -> None:
+    st = request.app.state
+    user = _resolve(request, db, check_csrf=False)
+    who = f"u{user.id}" if user else f"ip{request.client.host if request.client else 'unknown'}"
+    key = f"rl:{bucket}:{who}:{int(time.time() // 60)}"
+    try:
+        n = st.redis.incr(key)
+        if n == 1:
+            st.redis.expire(key, 61)
+    except Exception:
+        return
+    if n > limit:
+        raise AppError("rate_limited", "Too many requests, try again in a minute", 429)
 
 
 def rate_limit(bucket: str, setting: str):

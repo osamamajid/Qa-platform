@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     candidate_limit: int = 50
     search_cache_seconds: int = 300
     search_rate_limit_per_minute: int = 30
+    lookup_rate_limit_per_minute: int = 120   # related-questions / duplicate-check lookups
     write_rate_limit_per_minute: int = 60
     siamese_backend: str = "hashing"          # hashing | sbert
     sbert_model: str = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"

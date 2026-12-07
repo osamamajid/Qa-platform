@@ -18,10 +18,10 @@ def verify_password(pw: str, hashed: str) -> bool:
         return False
 
 
-def create_access_token(user_id: int, role: str, secret: str, minutes: int) -> tuple[str, str, int]:
+def create_access_token(user_id: int, role: str, secret: str, minutes: int, token_version: int = 0) -> tuple[str, str, int]:
     jti = uuid.uuid4().hex
     now = datetime.now(timezone.utc)
-    token = jwt.encode({"sub": str(user_id), "role": role, "jti": jti, "iat": int(now.timestamp()),
+    token = jwt.encode({"sub": str(user_id), "role": role, "jti": jti, "iat": int(now.timestamp()), "tv": token_version,
                         "exp": now + timedelta(minutes=minutes)}, secret, algorithm="HS256")
     return token, jti, minutes * 60
 

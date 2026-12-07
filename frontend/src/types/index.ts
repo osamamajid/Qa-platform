@@ -24,7 +24,8 @@ export interface SearchResult {
   accepted_answer: ResultAnswer | null; top_answer: ResultAnswer | null;
 }
 export interface SearchResponse {
-  query_id: number; query: string; language: string; model_version: string; total_candidates: number;
+  query_id: number | null; query: string; language: string; model_version: string; total_candidates: number;
+  low_confidence: boolean;
   latency_ms: number; cached: boolean; results: SearchResult[];
 }
 export interface ApiErrorBody { error: { code: string; message: string; details?: { errors?: { loc: (string | number)[]; msg: string }[] } } }

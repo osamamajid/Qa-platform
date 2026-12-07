@@ -75,7 +75,7 @@ def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, 
             p.search(p.qs[qi].title, exclude_ids={qi})
             latencies.append((time.perf_counter() - t) * 1000)
         # ablation: retrain LambdaMART without each feature group, same folds
-        Xtr, ytr, gtr = p.training_matrix(rank_ids)
+        Xtr, ytr, gtr = p.training_matrix(rank_ids, include_self=1 / 3)  # same as experiment F
         tests = [(qi, *p.features(p.qs[qi].title, {qi})) for qi in test]
         for name, drop in [("(all features)", [])] + list(ABLATION_GROUPS.items()):
             keep = [i for i, n in enumerate(FEATURES) if n not in drop]

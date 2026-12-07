@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_current_user_optional, rate_limit
+from app.api.deps import enforce_rate, get_current_user, get_current_user_optional, rate_limit
 from app.core.errors import AppError
 from app.database.session import get_db
 from app.models import Answer, Question, RelevanceJudgment, SearchQuery, SearchResult, User
@@ -11,11 +11,17 @@ from app.schemas import FeedbackIn, SearchIn
 router = APIRouter(tags=["search"])
 
 
-@router.post("/search", dependencies=[Depends(rate_limit("search", "search_rate_limit_per_minute"))])
+@router.post("/search")
 def search(data: SearchIn, request: Request, db: Session = Depends(get_db),
            user: User | None = Depends(get_current_user_optional)):
-    svc = request.app.state.search
-    res = svc.search(db, data.query, data.top_k, user.id if user else None, data.category_id)
+    st = request.app.state
+    is_user_search = data.purpose == "search"
+    enforce_rate(request, db, "search" if is_user_search else "lookup",
+                 st.settings.search_rate_limit_per_minute if is_user_search else st.settings.lookup_rate_limit_per_minute)
+    svc = st.search
+    lang = None if data.language in (None, "auto") else data.language
+    res = svc.search(db, data.query, data.top_k, user.id if user else None, data.category_id,
+                     language=lang, log=is_user_search)
     ids = [h["question_id"] for h in res["hits"]]
     qs = {q.id: q for q in db.scalars(select(Question).where(Question.id.in_(ids))).unique()}
     answers: dict[int, list[Answer]] = {}
@@ -46,6 +52,7 @@ def search(data: SearchIn, request: Request, db: Session = Depends(get_db),
         })
     return {"query_id": res["query_id"], "query": data.query, "language": res["language"],
             "model_version": svc.model_version, "total_candidates": res["total_candidates"],
+            "low_confidence": res["low_confidence"],
             "latency_ms": round(res["latency_ms"], 1), "cached": res["cached"], "results": results}
 
 

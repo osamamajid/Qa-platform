@@ -6,7 +6,7 @@ from ai_engine.preprocessing import detect_language
 from app.api.deps import get_current_user, get_current_user_optional, is_staff, rate_limit
 from app.core.errors import AppError
 from app.database.session import get_db
-from app.models import Answer, AuditLog, Question, QuestionTag, Tag, User
+from app.models import Answer, AuditLog, Category, Question, QuestionTag, Tag, User
 from app.schemas import AnswerIn, AnswerOut, AnswerUpdate, QuestionIn, QuestionUpdate
 from app.services import qa_service as qa
 
@@ -30,6 +30,12 @@ def _get_q(db, qid) -> Question:
     if not q:
         raise AppError("not_found", "Question not found", 404)
     return q
+
+
+def _check_category(db, cid: int | None):
+    if cid is not None and not db.get(Category, cid):
+        raise AppError("validation_error", "Unknown category", 422,
+                       {"errors": [{"loc": ["body", "category_id"], "msg": "unknown category"}]})
 
 
 def _can_edit(user: User, owner_id: int | None):
@@ -63,6 +69,7 @@ def list_questions(db: Session = Depends(get_db), page: int = Query(1, ge=1), pa
 @router.post("/questions", status_code=201, dependencies=[Depends(_write)])
 def create_question(data: QuestionIn, request: Request, bg: BackgroundTasks, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
+    _check_category(db, data.category_id)
     q = Question(user_id=user.id, title=data.title, body=data.body, category_id=data.category_id,
                  language=data.language or detect_language(f"{data.title} {data.body}"))
     q.tags = qa.get_tags(db, data.tags)
@@ -86,6 +93,7 @@ def update_question(qid: int, data: QuestionUpdate, request: Request, bg: Backgr
                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     q = _get_q(db, qid)
     _can_edit(user, q.user_id)
+    _check_category(db, data.category_id)
     if data.status is not None and data.status != q.status.value and not is_staff(user):
         raise AppError("forbidden", "Only moderators can open or close questions", 403)
     if (data.title is not None and data.title != q.title) or (data.body is not None and data.body != q.body):

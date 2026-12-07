@@ -14,7 +14,8 @@ from app.core.errors import AppError
 from app.database.session import get_db
 from app.models import (Answer, AuditLog, Category, ModelRegistry, ModelStatus, Question, RelevanceJudgment, Report,
                         Role, SearchQuery, SearchResult, Tag, User)
-from app.schemas import CategoryIn, CategoryOut, UserOut
+from app.schemas import AdminUserUpdate, CategoryIn, CategoryOut, UserOut
+from app.services.jobs import list_jobs, run_job
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 admin_only = require_role(Role.admin)
@@ -116,17 +117,19 @@ def evaluate_model(mid: int, request: Request, db: Session = Depends(get_db), us
     svc, SessionLocal = request.app.state.search, request.app.state.SessionLocal
 
     def job():  # runs off the request thread; live search keeps using the active model
-        try:
-            res = svc.evaluate(m)
-            with SessionLocal() as s:
-                mm = s.get(ModelRegistry, mid)
-                mm.evaluation_metrics = {**(mm.evaluation_metrics or {}), **res}
-                s.add(AuditLog(user_id=user.id, action="model.evaluate", target=mm.model_version))
-                s.commit()
-        except Exception:
-            log.exception("evaluation failed for model %s", mid)
-    threading.Thread(target=job, daemon=True).start()
-    return {"status": "started", "model_id": mid}
+        res = svc.evaluate(m)
+        with SessionLocal() as s:
+            mm = s.get(ModelRegistry, mid)
+            mm.evaluation_metrics = {**(mm.evaluation_metrics or {}), **res}
+            s.add(AuditLog(user_id=user.id, action="model.evaluate", target=mm.model_version))
+            s.commit()
+        return res["evaluation"]
+    return {"status": "started", "model_id": mid, "job_id": run_job(request.app.state.redis, "evaluate", m.model_version, job)}
+
+
+@router.get("/jobs")
+def jobs(request: Request, _: User = Depends(staff)):
+    return list_jobs(request.app.state.redis)
 
 
 @router.post("/models/{mid}/activate")
@@ -142,24 +145,21 @@ def train_model(request: Request, user: User = Depends(admin_only)):
     st = request.app.state
 
     def job():
-        try:
-            from ai_engine.data import Row
-            from scripts.train import train_rows
-            with st.SessionLocal() as s:
-                qs = st.search._load_questions(s)
-            rows = [Row(str(q.id), q.title, q.body, q.answer_text, q.category, q.language, q.tags, q.group or f"q{q.id}")
-                    for q in qs]
-            p, holdout = train_rows(rows)
-            p.save(Path(st.settings.model_dir) / p.version, {"trained_from": "database", "questions": len(rows),
-                                                           "holdout": holdout})
-            with st.SessionLocal() as s:
-                st.search.sync_registry(s)
-                s.add(AuditLog(user_id=user.id, action="model.train", target=p.version))
-                s.commit()
-        except Exception:
-            log.exception("training failed")
-    threading.Thread(target=job, daemon=True).start()
-    return {"status": "started"}
+        from ai_engine.data import Row
+        from scripts.train import train_rows
+        with st.SessionLocal() as s:
+            qs = st.search._load_questions(s)
+        rows = [Row(str(q.id), q.title, q.body, q.answer_text, q.category, q.language, q.tags, q.group or f"q{q.id}")
+                for q in qs]
+        p, holdout = train_rows(rows)
+        p.save(Path(st.settings.model_dir) / p.version, {"trained_from": "database", "questions": len(rows),
+                                                       "holdout": holdout})
+        with st.SessionLocal() as s:
+            st.search.sync_registry(s)
+            s.add(AuditLog(user_id=user.id, action="model.train", target=p.version))
+            s.commit()
+        return {"version": p.version, "holdout": holdout}
+    return {"status": "started", "job_id": run_job(st.redis, "train", None, job)}
 
 
 @router.post("/datasets", status_code=201)
@@ -198,18 +198,16 @@ def users(db: Session = Depends(get_db), _: User = Depends(staff), q: str | None
 
 
 @router.put("/users/{uid}")
-def update_user(uid: int, payload: dict, db: Session = Depends(get_db), admin: User = Depends(admin_only)):
+def update_user(uid: int, payload: AdminUserUpdate, db: Session = Depends(get_db), admin: User = Depends(admin_only)):
     u = db.get(User, uid)
     if not u:
         raise AppError("not_found", "User not found", 404)
-    if "role" in payload:
-        if payload["role"] not in [r.value for r in Role]:
-            raise AppError("validation_error", "Unknown role", 422)
-        if u.id == admin.id and payload["role"] != "admin":
-            raise AppError("forbidden", "You cannot demote yourself", 403)
-        u.role = Role(payload["role"])
-    if "is_active" in payload:
-        u.is_active = bool(payload["is_active"])
+    if u.id == admin.id and (payload.is_active is False or (payload.role and payload.role != "admin")):
+        raise AppError("forbidden", "You cannot deactivate or demote yourself", 403)
+    if payload.role:
+        u.role = Role(payload.role)
+    if payload.is_active is not None:
+        u.is_active = payload.is_active
     db.add(AuditLog(user_id=admin.id, action="user.update", target=str(uid)))
     return {"ok": True}
 

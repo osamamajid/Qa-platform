@@ -18,7 +18,7 @@ STOPWORDS = frozenset("""
 في من الي على عن مع هل ما ماذا كيف لماذا متي اين هو هي هم انا انت هذا هذه ذلك تلك التي الذي
 الذين او ثم قد لا لم لن ان كان يكون بعد قبل عند كل اي احد بين حتي اذا لكن رغم ايضا شنو منو شلون
 اريد ابي استطيع اقدر يمكن ممكن طريقه افضل كيفيه عمل اعمل
-the a an to of in on for is are how what why do does with my and or can i from by be it this that
+the a an to of in on for is are how what why do does with my and or can i from by be this that s t d m
 """.split())
 
 
@@ -26,6 +26,9 @@ def normalize(text: str) -> str:
     """Unicode NFKC, lowercase, remove diacritics/tatweel, unify alef/ya/ta-marbuta/hamza seats."""
     t = unicodedata.normalize("NFKC", text or "").lower()
     t = _DIACRITICS.sub("", t)
+    # keep programming-language names that are only letters + symbols: c# → csharp, c++ → cplusplus
+    t = re.sub(r"(?<![a-z0-9])([a-z])\+\+", r"\1plusplus", t)
+    t = re.sub(r"(?<![a-z0-9])([a-z])#", r"\1sharp", t)
     t = re.sub("[إأآٱ]", "ا", t)
     t = t.replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي")
     t = _NON_WORD.sub(" ", t).replace("_", " ")
@@ -47,7 +50,8 @@ def _stem(tok: str) -> str:
 
 
 def lexical_tokens(text: str) -> list[str]:
-    return [_stem(w) for w in normalize(text).split() if w not in STOPWORDS and len(w) > 1]
+    return [_stem(w) for w in normalize(text).split()
+            if w not in STOPWORDS and (len(w) > 1 or _LATIN.match(w))]  # single Latin letters: R, C
 
 
 def semantic_text(text: str) -> str:

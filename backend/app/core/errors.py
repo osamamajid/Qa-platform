@@ -31,6 +31,12 @@ def install_error_handlers(app: FastAPI) -> None:
         errs = [{"loc": list(x["loc"]), "msg": x["msg"]} for x in e.errors()]
         return JSONResponse(_body("validation_error", "Invalid request", {"errors": errs}), status_code=422)
 
+    from sqlalchemy.exc import IntegrityError
+
+    @app.exception_handler(IntegrityError)
+    async def _integrity(_: Request, e: IntegrityError):  # e.g. two identical requests racing
+        return JSONResponse(_body("conflict", "This conflicts with existing data; refresh and try again"), status_code=409)
+
     @app.exception_handler(Exception)
     async def _any(_: Request, e: Exception):
         import logging

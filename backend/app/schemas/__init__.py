@@ -198,6 +198,18 @@ class ReportIn(BaseModel):
     answer_id: int | None = None
     reason: str = Field(min_length=3, max_length=1000)
 
+    @model_validator(mode="after")
+    def one_target(self):
+        if (self.question_id is None) == (self.answer_id is None):
+            raise ValueError("give exactly one of question_id / answer_id")
+        return self
+
+
+class AdminUserUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str | None = Field(default=None, pattern=r"^(user|moderator|admin)$")
+    is_active: bool | None = Field(default=None, strict=True)
+
 
 # ---------------- search
 class SearchIn(BaseModel):
@@ -205,6 +217,8 @@ class SearchIn(BaseModel):
     language: str | None = Field(default=None, pattern=r"^(ar|en|mixed|auto)$")
     top_k: int = Field(default=10, ge=1, le=50)
     category_id: int | None = None
+    # "search" = a user search (logged, 30/min); "related"/"duplicate_check" = UI lookups (not logged, looser limit)
+    purpose: str = Field(default="search", pattern=r"^(search|related|duplicate_check)$")
 
     @field_validator("query")
     @classmethod

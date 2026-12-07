@@ -27,7 +27,7 @@ export function AskPage() {
   const dTitle = useDebounced(title.trim(), 600);
   const dupes = useQuery({
     queryKey: ["dupes", dTitle], enabled: dTitle.length >= 10, retry: false,
-    queryFn: () => api<SearchResponse>("/search", { body: { query: dTitle, top_k: 5 } }),
+    queryFn: () => api<SearchResponse>("/search", { body: { query: dTitle, top_k: 5, purpose: "duplicate_check" } }),
   });
   const create = useMutation({
     mutationFn: () => api<Question>("/questions", { body: {
@@ -74,7 +74,8 @@ export function AskPage() {
             : dupes.isFetching ? <p className="text-sm text-ink-faint">جارٍ الفحص…</p>
               : (
                 <ul className="space-y-3">
-                  {dupes.data?.results.map((r) => (
+                  {dupes.data?.low_confidence && <li className="text-sm text-ink-soft">لا يوجد سؤال قريب واضح. يبدو سؤالك جديداً.</li>}
+                  {!dupes.data?.low_confidence && dupes.data?.results.map((r) => (
                     <li key={r.question_id}>
                       <Link to={r.url} target="_blank" dir="auto" className="text-sm text-teal-dark hover:text-teal">{r.title}</Link>
                       <div className="text-xs text-ink-faint">{r.accepted_answer ? "له إجابة مقبولة" : `${r.answers_count} إجابة`}</div>

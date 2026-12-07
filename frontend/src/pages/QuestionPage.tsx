@@ -55,7 +55,7 @@ export function QuestionPage() {
   const q = useQuery({ queryKey: ["question", id], queryFn: () => api<Question>(`/questions/${id}`) });
   const related = useQuery({
     queryKey: ["related", id], enabled: !!q.data,
-    queryFn: () => api<SearchResponse>("/search", { body: { query: q.data!.title, top_k: 6 } }),
+    queryFn: () => api<SearchResponse>("/search", { body: { query: q.data!.title, top_k: 6, purpose: "related" } }),
   });
   const refresh = () => qc.invalidateQueries({ queryKey: ["question", id] });
   const vote = useMutation({ mutationFn: (v: 1 | -1) => api("/votes", { body: { question_id: Number(id), vote_type: v } }), onSuccess: refresh, onError: (e: ApiError) => setErr(e.message) });

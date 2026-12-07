@@ -6,6 +6,7 @@ question_id, question_title, question_body, answer_text, category, language, tag
 """
 import csv
 import hashlib
+import io
 import json
 import random
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ class Row:
     duplicate_group: str = ""
 
 
-def _row(d: dict, line: int) -> Row:
+def _row(d: dict, line: int, ns: str = "") -> Row:
     title = (d.get("question_title") or "").strip()
     if not title:
         raise DatasetError(f"line {line}: missing question_title")
@@ -42,20 +43,23 @@ def _row(d: dict, line: int) -> Row:
     qid = str(d.get("question_id") or f"r{line}")
     return Row(qid, title, (d.get("question_body") or "").strip(), (d.get("answer_text") or "").strip(),
                (d.get("category") or "").strip(), d.get("language") or detect_language(title), tags,
-               str(d.get("duplicate_group") or qid))
+               str(d.get("duplicate_group") or f"{ns}{qid}"))  # namespaced default: no clash across files
 
 
 def load_dataset(path) -> list[Row]:
     path = Path(path)
-    text = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
+    text = raw.decode("utf-8-sig")
+    ns = hashlib.sha256(raw).hexdigest()[:8] + ":"
     if path.suffix == ".csv":
-        return [_row(d, i + 2) for i, d in enumerate(csv.DictReader(text.splitlines()))]
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        return [_row(d, reader.line_num, ns) for d in reader]
     if path.suffix == ".jsonl":
         rows = []
         for i, line in enumerate(text.splitlines(), 1):
             if line.strip():
                 try:
-                    rows.append(_row(json.loads(line), i))
+                    rows.append(_row(json.loads(line), i, ns))
                 except json.JSONDecodeError as e:
                     raise DatasetError(f"line {i}: invalid JSON ({e.msg})") from None
         return rows
@@ -68,7 +72,7 @@ def load_dataset(path) -> list[Row]:
                 rows.append(_row({"question_id": f"d{n}", "question_title": q, "answer_text": t["answer"],
                                   "category": t["category"], "tags": t["tags"], "duplicate_group": f"g{g}"}, n))
         return rows
-    return [_row(d, i + 1) for i, d in enumerate(data)]
+    return [_row(d, i + 1, ns) for i, d in enumerate(data)]
 
 
 def clean(rows: list[Row]) -> tuple[list[Row], dict]:

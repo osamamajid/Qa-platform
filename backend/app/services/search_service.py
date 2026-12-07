@@ -190,7 +190,8 @@ class SearchService:
         return {qid: shrunk_ctr(float(total), int(n)) for qid, total, n in rows}
 
     # ------------------------------------------------------------ search
-    def search(self, db: Session, query: str, top_k: int, user_id: int | None, category_id: int | None = None) -> dict:
+    def search(self, db: Session, query: str, top_k: int, user_id: int | None, category_id: int | None = None,
+               language: str | None = None, log: bool = True) -> dict:
         if not self.pipeline:  # e.g. this worker lost a startup race or started before a model existed
             try:
                 self.load_active()
@@ -208,7 +209,7 @@ class SearchService:
         elif self._shared_version() != self.generation:
             self.reindex()
         key = "search:" + hashlib.sha256(
-            f"{self.model_version}|{self.generation}|{normalize(query)}|{top_k}|{category_id}".encode()).hexdigest()
+            f"{self.model_version}|{self.generation}|{normalize(query)}|{top_k}|{category_id}|{language}".encode()).hexdigest()
         cached = None
         try:
             cached = self.redis.get(key)
@@ -217,13 +218,13 @@ class SearchService:
         if cached:
             payload = json.loads(cached)
         else:
+            restrict = set(db.scalars(select(Question.id).where(Question.category_id == category_id))) \
+                if category_id else None   # candidates come from the whole category, not a top-50 post-filter
             with self._lock:
-                out = self.pipeline.search(query, top_k=50 if category_id else top_k)
+                out = self.pipeline.search(query, top_k=top_k, restrict_ids=restrict, query_language=language)
             hits = out.results
-            if category_id:
-                allowed = set(db.scalars(select(Question.id).where(Question.category_id == category_id)))
-                hits = [h for h in hits if h.question_id in allowed][:top_k]
             payload = {"language": out.language, "total_candidates": out.total_candidates,
+                       "low_confidence": out.low_confidence,
                        "timings_ms": out.timings_ms,
                        "hits": [{"question_id": h.question_id, "retrieval_scores": h.retrieval_scores,
                                  "semantic_score": h.semantic_score, "ranking_score": h.ranking_score} for h in hits]}
@@ -231,6 +232,8 @@ class SearchService:
                 self.redis.setex(key, self.settings.search_cache_seconds, json.dumps(payload))
             except Exception:
                 pass
+        if not log:  # UI lookups (related questions, duplicate check) are not user searches
+            return {"query_id": None, "latency_ms": (time.perf_counter() - t0) * 1000, "cached": bool(cached), **payload}
         sq = SearchQuery(user_id=user_id, query_text=query, language=payload["language"],
                          model_version=self.model_version, total_candidates=payload["total_candidates"],
                          latency_ms=(time.perf_counter() - t0) * 1000)

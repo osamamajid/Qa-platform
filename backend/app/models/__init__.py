@@ -45,9 +45,19 @@ class User(Base):
     role: Mapped[Role] = mapped_column(Enum(Role, name="role"), default=Role.user, server_default="user")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     email_verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
-    tokens_valid_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # sessions before this are revoked
+    tokens_valid_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # last password reset (audit)
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # bump = revoke all sessions
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    __table_args__ = (Index("uq_users_username_lower", func.lower(username), unique=True),
+                      Index("uq_users_email_lower", func.lower(email), unique=True))
+
+
+class RevokedToken(Base):
+    """Durable logout list (Redis can be flushed/evicted; PostgreSQL cannot silently forget)."""
+    __tablename__ = "revoked_tokens"
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class Category(Base):

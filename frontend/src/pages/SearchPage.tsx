@@ -60,7 +60,7 @@ function AnswerPanel({ r }: { r: SearchResult }) {
   );
 }
 
-function ResultCard({ r, queryId }: { r: SearchResult; queryId: number }) {
+function ResultCard({ r, queryId }: { r: SearchResult; queryId: number | null }) {
   const [sent, setSent] = useState<boolean | null>(null);
   const fb = useMutation({
     mutationFn: (helpful: boolean) => api(`/search/${queryId}/feedback`, { body: { question_id: r.question_id, helpful } }),
@@ -83,7 +83,7 @@ function ResultCard({ r, queryId }: { r: SearchResult; queryId: number }) {
         </div>
         <AnswerPanel r={r} />
         <div className="flex items-center gap-3 text-xs text-ink-soft">
-          {sent === null ? (
+          {queryId === null ? null : sent === null ? (
             <>
               <span>هل هذه النتيجة تجيب عن سؤالك؟</span>
               <button className="rounded border border-line px-2 py-1 hover:border-accepted hover:text-accepted" disabled={fb.isPending} onClick={() => fb.mutate(true)}>نعم</button>
@@ -141,6 +141,12 @@ export function SearchPage() {
             <h2 className="font-semibold">الأسئلة الأقرب لسؤالك</h2>
             <span className="text-xs text-ink-faint" dir="ltr">model {search.data.model_version}{search.data.cached ? " · cached" : ""}</span>
           </div>
+          {search.data.low_confidence && (
+            <div className="my-4"><Notice kind="info">
+              لم نجد سؤالاً يشترك مع سؤالك في كلماته. النتائج التالية هي الأقرب في المعنى وقد لا تكون مرتبطة.{" "}
+              <Link to={`/ask?title=${encodeURIComponent(q)}`} className="font-medium underline">اطرح سؤالك على المجتمع</Link>
+            </Notice></div>
+          )}
           <ol>{search.data.results.map((r) => <ResultCard key={r.question_id} r={r} queryId={search.data!.query_id} />)}</ol>
           <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
             {topK < 30 && search.data.results.length === topK ? (
