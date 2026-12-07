@@ -85,7 +85,7 @@ export function VoteControl({ count, mine, onVote, disabled }: { count: number; 
   return (
     <div className="flex flex-col items-center gap-1.5">
       {btn(1, "تصويت إيجابي", "M10 4l6 8H4z")}
-      <span className="font-medium tabular-nums">{count}</span>
+      <span key={count} className="bump font-medium tabular-nums" aria-live="polite">{count}</span>
       {btn(-1, "تصويت سلبي", "M10 16L4 8h12z")}
     </div>
   );

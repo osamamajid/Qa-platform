@@ -51,13 +51,24 @@ def _query_metrics(p: SearchPipeline, qi: int, stage: str) -> dict:
             "_top3": [h.question_id for h in res[:3]]}
 
 
-def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, log=print) -> dict:
+def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, log=print,
+            max_queries_per_fold: int | None = None, pairs: list[tuple[int, int, int]] | None = None) -> dict:
+    """pairs: optional labeled (i, j, label) question pairs for pair-level accuracy/F1 on held-out folds."""
+    import random
     folds = make_group_folds(rows, n_folds, seed)
+    gsize: dict = {}
+    for r in rows:
+        gsize[r.duplicate_group] = gsize.get(r.duplicate_group, 0) + 1
+    fold_of = {i: k for k, fo in enumerate(folds) for i in fo}
+    pair_scores = {"tfidf": [], "siamese": [], "full_rank_score": []}
     per_query = {k: {} for k in EXPERIMENTS}
     ablation = {g: [] for g in ["(all features)"] + list(ABLATION_GROUPS)}
     latencies, importances, embed_ms = [], [], []
     for f in range(n_folds):
         test, rank_ids = folds[f], folds[(f + 1) % n_folds]
+        test = [i for i in test if gsize[rows[i].duplicate_group] > 1]   # queries that have a duplicate
+        if max_queries_per_fold and len(test) > max_queries_per_fold:
+            test = sorted(random.Random(seed + f).sample(test, max_queries_per_fold))
         sia_ids = [i for k, fo in enumerate(folds) if k not in (f, (f + 1) % n_folds) for i in fo]
         pipes = {}
         for dense in (False, True):
@@ -70,6 +81,21 @@ def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, 
             for qi in test:
                 per_query[key][qi] = _query_metrics(pipes[dense], qi, stage)
         p = pipes[False]
+        if pairs:  # held-out pairs: both questions in the test fold (never seen by Siamese or ranker)
+            from ai_engine.preprocessing import semantic_text
+            hold = [(a, b, y) for a, b, y in pairs if fold_of[a] == f and fold_of[b] == f]
+            feat_cache: dict = {}
+            for a, b, y in hold:
+                ta, tb = rows[a].question_title, rows[b].question_title
+                ea, eb = p.encoder.encode([semantic_text(ta), semantic_text(tb)])
+                pair_scores["siamese"].append((f, float(ea @ eb), y))
+                pair_scores["tfidf"].append((f, float(p.tfidf.scores(ta)[b]), y))
+                if a not in feat_cache:  # normal top-50 candidates; b not retrieved → pipeline says "not similar"
+                    X, cands = p.features(ta, {a})
+                    feat_cache[a] = ({c.doc_idx: j for j, c in enumerate(cands)}, p.ranker.predict(X) if len(cands) else [])
+                pos, sc_all = feat_cache[a]
+                sc = float(sc_all[pos[b]]) if b in pos else -99.0
+                pair_scores["full_rank_score"].append((f, sc, y))
         for qi in test:
             t = time.perf_counter()
             p.search(p.qs[qi].title, exclude_ids={qi})
@@ -87,9 +113,10 @@ def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, 
                 ablation[name].append(ndcg_at(grades, [grade(q, c) for c in p.qs if c.id != q.id], 10))
     summary = {k: {m: float(np.mean([v[m] for v in per_query[k].values()])) for m in METRIC_KEYS}
                for k in EXPERIMENTS}
+    pair_eval = _pair_eval(pair_scores) if pairs else None
     by_lang = {}
     for lang in ("ar", "en", "mixed"):
-        ids = [i for i, r in enumerate(rows) if r.language == lang]
+        ids = [i for i in per_query["F"] if rows[i].language == lang]  # evaluated (sampled) queries only
         if ids:
             by_lang[lang] = {"n": len(ids), **{k: {m: float(np.mean([per_query[k][i][m] for i in ids]))
                                                    for m in ("NDCG@10", "MRR", "R@50")} for k in ("C", "F", "F+dense")}}
@@ -101,6 +128,7 @@ def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, 
     worst = sorted(per_query["F"], key=lambda i: (per_query["F"][i]["NDCG@10"], i))[:12]
     return {
         "n_questions": len(rows), "n_groups": len({r.duplicate_group for r in rows}), "n_folds": n_folds,
+        "n_queries": len(per_query["F"]), "pair_eval": pair_eval,
         "summary": summary, "by_language": by_lang,
         "ablation_ndcg10": {k: float(np.mean(v)) for k, v in ablation.items()},
         "feature_importance_gain": dict(sorted(imp.items(), key=lambda x: -x[1])),
@@ -115,16 +143,46 @@ def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, 
     }
 
 
+def _pair_eval(scores: dict) -> dict:
+    """Threshold chosen on the other folds' pairs, applied to this fold's pairs (no tuning on test)."""
+    out = {}
+    for name, rows in scores.items():
+        if not rows:
+            continue
+        folds = sorted({f for f, *_ in rows})
+        tp = fp = fn = tn = 0
+        for f in folds:
+            train = [(s, y) for g, s, y in rows if g != f] or [(s, y) for g, s, y in rows]
+            cands = sorted({s for s, _ in train})
+            best = max(cands, key=lambda t: sum((s >= t) == bool(y) for s, y in train))
+            for g, s, y in rows:
+                if g == f:
+                    pred = s >= best
+                    tp += pred and y; fp += pred and not y; fn += (not pred) and y; tn += (not pred) and not y
+        prec = tp / (tp + fp) if tp + fp else 0.0
+        rec = tp / (tp + fn) if tp + fn else 0.0
+        out[name] = {"pairs": tp + fp + fn + tn, "accuracy": (tp + tn) / max(1, tp + fp + fn + tn),
+                     "precision": prec, "recall": rec, "F1": 2 * prec * rec / (prec + rec) if prec + rec else 0.0}
+    return out
+
+
 def to_markdown(r: dict, dataset_note: str) -> str:
     L = ["# Research results — hybrid retrieval & ranking", "",
          f"_Generated by `scripts/evaluate.py` on {time.strftime('%Y-%m-%d %H:%M')}. Every number below comes from that run._", "",
          f"**Dataset:** {dataset_note} — {r['n_questions']} questions, {r['n_groups']} duplicate groups. "
          f"**Protocol:** {r['n_folds']}-fold CV grouped by duplicate group (Siamese: 3 folds, LambdaMART: 1 fold, "
-         "test: 1 unseen fold). Relevant = same duplicate group (grade 3); graded NDCG also uses tag (2) and category (1).", "",
+         "test: 1 unseen fold). Relevant = same duplicate group (grade 3); graded NDCG also uses tag (2) and category (1). "
+         f"Queries evaluated: {r.get('n_queries')} (questions that have at least one duplicate).", "",
          "## Experiments A–F", "", "| Exp | Method | " + " | ".join(METRIC_KEYS) + " |",
          "|---|---|" + "---|" * len(METRIC_KEYS)]
     for k, (name, _, _) in EXPERIMENTS.items():
         L.append(f"| {k} | {name} | " + " | ".join(f"{r['summary'][k][m]:.3f}" for m in METRIC_KEYS) + " |")
+    if r.get("pair_eval"):
+        L += ["", "## Pair classification on held-out labeled pairs (same meaning: yes/no)", "",
+              "Threshold picked on the other folds' pairs. Not the official test set (its labels are not public).", "",
+              "| Score used | Pairs | Accuracy | Precision | Recall | F1 |", "|---|---|---|---|---|---|"]
+        for k, v in r["pair_eval"].items():
+            L.append(f"| {k} | {v['pairs']} | {v['accuracy']:.3f} | {v['precision']:.3f} | {v['recall']:.3f} | {v['F1']:.3f} |")
     L += ["", "## Arabic vs English vs mixed queries", "", "| Language | n | Exp | NDCG@10 | MRR | R@50 |", "|---|---|---|---|---|---|"]
     for lang, d in r["by_language"].items():
         for k in ("C", "F", "F+dense"):

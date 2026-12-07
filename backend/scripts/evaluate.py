@@ -21,10 +21,19 @@ if __name__ == "__main__":
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--note", default="SYNTHETIC demo set (for demonstration only — not a real benchmark)")
+    ap.add_argument("--max-queries", type=int, default=None, help="sample this many test queries per fold")
+    ap.add_argument("--pairs", default=None, help="jsonl of labeled pairs {q1,q2,label} for pair-level F1")
     a = ap.parse_args()
-    rows, stats = clean(load_dataset(a.data))
+    rows = load_dataset(a.data)
+    stats = {"rows": len(rows)}
+    if not a.pairs:
+        rows, stats = clean(rows)
     print("dataset:", stats)
-    res = run_all(rows, a.folds, epochs=a.epochs)
+    pairs = None
+    if a.pairs:
+        idx = {r.question_id: i for i, r in enumerate(rows)}
+        pairs = [(idx[d["q1"]], idx[d["q2"]], int(d["label"])) for d in map(json.loads, open(a.pairs, encoding="utf-8"))]
+    res = run_all(rows, a.folds, epochs=a.epochs, max_queries_per_fold=a.max_queries, pairs=pairs)
     Path(a.json).parent.mkdir(parents=True, exist_ok=True)
     Path(a.json).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
     Path(a.out).write_text(to_markdown(res, a.note), encoding="utf-8")

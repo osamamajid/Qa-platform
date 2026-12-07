@@ -33,3 +33,8 @@ def test_extract_keywords_prefers_rare_terms():
 
 def test_empty_and_symbols_only():
     assert lexical_tokens("   ") == [] and lexical_tokens("😀 !!") == []
+
+
+def test_stopwords_match_after_normalization():
+    toks = lexical_tokens("كيف اضبط الجدار الناري على السيرفر إلى متى")
+    assert "علي" not in toks and "الي" not in toks and "متي" not in toks

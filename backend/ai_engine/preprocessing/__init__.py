@@ -49,6 +49,9 @@ def _stem(tok: str) -> str:
     return tok
 
 
+STOPWORDS = frozenset(normalize(w) for w in STOPWORDS)  # compare in normalized form (على → علي)
+
+
 def lexical_tokens(text: str) -> list[str]:
     return [_stem(w) for w in normalize(text).split()
             if w not in STOPWORDS and (len(w) > 1 or _LATIN.match(w))]  # single Latin letters: R, C

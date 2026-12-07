@@ -7,6 +7,7 @@ import { useAuth } from "../contexts/AuthContext";
 import { RichText } from "../components/RichText";
 import { Button, Notice, Spinner, TagChip, TextArea, VoteControl } from "../components/ui";
 import { timeAgo } from "../hooks/format";
+import { useToast } from "../components/Toast";
 
 function Byline({ who, when, verb }: { who?: { id: number; username: string; reputation: number } | null; when: string; verb: string }) {
   return (
@@ -18,18 +19,28 @@ function Byline({ who, when, verb }: { who?: { id: number; username: string; rep
   );
 }
 
+function AcceptedMark() {
+  return (
+    <div className="flex items-center gap-1.5 text-sm font-medium text-accepted">
+      <svg viewBox="0 0 20 20" className="draw h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M4 10.5l4 4 8-9" /></svg>
+      الإجابة المقبولة
+    </div>
+  );
+}
+
 function AnswerBlock({ a, q, onChanged }: { a: Answer; q: Question; onChanged: () => void }) {
   const { user } = useAuth();
+  const toast = useToast();
   const [err, setErr] = useState("");
   const vote = useMutation({ mutationFn: (v: 1 | -1) => api("/votes", { body: { answer_id: a.id, vote_type: v } }), onSuccess: onChanged, onError: (e: ApiError) => setErr(e.message) });
-  const accept = useMutation({ mutationFn: () => api(`/answers/${a.id}/accept`, { method: "POST" }), onSuccess: onChanged });
+  const accept = useMutation({ mutationFn: () => api(`/answers/${a.id}/accept`, { method: "POST" }), onSuccess: () => { onChanged(); toast("قُبلت الإجابة"); } });
   const del = useMutation({ mutationFn: () => api(`/answers/${a.id}`, { method: "DELETE" }), onSuccess: onChanged });
   const canEdit = user && (user.id === a.author?.id || user.role !== "user");
   return (
-    <article className={`flex gap-5 rounded-e border-s-4 bg-white p-5 ${a.is_accepted ? "border-accepted" : "border-line"}`} aria-label={a.is_accepted ? "الإجابة المقبولة" : "إجابة"}>
+    <article className={`flex gap-5 rounded-e border-s-4 bg-white p-5 transition-colors duration-500 ${a.is_accepted ? "border-accepted" : "border-line"}`} aria-label={a.is_accepted ? "الإجابة المقبولة" : "إجابة"}>
       <VoteControl count={a.votes_count} mine={a.my_vote} disabled={!user} onVote={(v) => vote.mutate(v)} />
       <div className="min-w-0 flex-1 space-y-3">
-        {a.is_accepted && <div className="text-sm font-medium text-accepted">✓ الإجابة المقبولة</div>}
+        {a.is_accepted && <AcceptedMark />}
         <RichText text={a.answer_text} />
         {err && <Notice>{err}</Notice>}
         <div className="flex flex-wrap items-center gap-4 pt-1">
@@ -49,6 +60,7 @@ export function QuestionPage() {
   const { user } = useAuth();
   const nav = useNavigate();
   const qc = useQueryClient();
+  const toast = useToast();
   const [answer, setAnswer] = useState("");
   const [comment, setComment] = useState("");
   const [err, setErr] = useState("");
@@ -61,11 +73,11 @@ export function QuestionPage() {
   const vote = useMutation({ mutationFn: (v: 1 | -1) => api("/votes", { body: { question_id: Number(id), vote_type: v } }), onSuccess: refresh, onError: (e: ApiError) => setErr(e.message) });
   const post = useMutation({
     mutationFn: () => api("/answers", { body: { question_id: Number(id), answer_text: answer } }),
-    onSuccess: () => { setAnswer(""); refresh(); }, onError: (e: ApiError) => setErr(e.fields.answer_text ? "الإجابة قصيرة جداً." : e.message),
+    onSuccess: () => { setAnswer(""); refresh(); toast("نُشرت إجابتك"); }, onError: (e: ApiError) => setErr(e.fields.answer_text ? "الإجابة قصيرة جداً." : e.message),
   });
   const addComment = useMutation({
     mutationFn: () => api("/comments", { body: { question_id: Number(id), content: comment } }),
-    onSuccess: () => { setComment(""); refresh(); }, onError: (e: ApiError) => setErr(e.message),
+    onSuccess: () => { setComment(""); refresh(); toast("أُضيف تعليقك"); }, onError: (e: ApiError) => setErr(e.message),
   });
   const del = useMutation({ mutationFn: () => api(`/questions/${id}`, { method: "DELETE" }), onSuccess: () => nav("/questions") });
 
