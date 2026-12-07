@@ -1,0 +1,25 @@
+# Production overrides:  docker compose -f deployment/docker-compose.yml -f deployment/docker-compose.prod.yml up -d
+services:
+  postgres:
+    restart: always
+    logging: { driver: json-file, options: { max-size: "20m", max-file: "5" } }
+  redis:
+    restart: always
+  backend:
+    restart: always
+    environment:
+      ENVIRONMENT: production
+      COOKIE_SECURE: "true"
+      WEB_WORKERS: "4"
+      CORS_ORIGINS: '["https://${PUBLIC_HOST:?set PUBLIC_HOST}"]'
+    logging: { driver: json-file, options: { max-size: "20m", max-file: "5" } }
+  frontend:
+    restart: always
+    ports: ["80:80"]
+  backup:
+    image: postgres:16-alpine
+    restart: always
+    environment: { PGPASSWORD: "${POSTGRES_PASSWORD}" }
+    volumes: [../backups:/backups, ../scripts/backup.sh:/backup.sh:ro]
+    entrypoint: ["sh", "-c", "while true; do sh /backup.sh; sleep 86400; done"]
+    depends_on: [postgres]

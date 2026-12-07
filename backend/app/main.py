@@ -14,6 +14,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    if settings.environment == "production":
+        if len(settings.jwt_secret) < 32 or settings.jwt_secret == "change-me":
+            raise RuntimeError("JWT_SECRET must be set to a random value of at least 32 characters in production")
+        if not settings.cookie_secure:
+            raise RuntimeError("COOKIE_SECURE must be true in production (serve over HTTPS)")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -57,9 +62,4 @@ def _startup_hook(app: FastAPI) -> None:
         logging.getLogger("app").exception("search model failed to load; search returns 503 until fixed")
 
 
-app = None
-if __name__ != "__main__":  # uvicorn app.main:app
-    try:
-        app = create_app()
-    except Exception:  # settings missing at import time in tests
-        app = None
+app = None if __name__ == "__main__" else create_app()  # uvicorn app.main:app

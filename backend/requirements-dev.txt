@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest==9.1.1
+httpx==0.29.0
+pip-audit
+# optional pretrained Siamese backend (needs Hugging Face access or a local model dir):
+# sentence-transformers
