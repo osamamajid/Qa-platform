@@ -20,4 +20,10 @@ class Settings(BaseSettings):
     siamese_backend: str = "hashing"          # hashing | sbert
     sbert_model: str = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
     smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str = "no-reply@example.com"
+    public_url: str = "http://localhost:5173"
+    login_max_failures: int = 5          # per account per 15 minutes
     seed_demo_data: bool = False

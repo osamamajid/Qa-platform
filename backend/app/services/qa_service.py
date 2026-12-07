@@ -83,18 +83,43 @@ def cast_vote(db: Session, user, question_id: int | None, answer_id: int | None,
     owner = db.get(User, target.user_id) if target.user_id else None
     existing = db.scalar(select(Vote).where(Vote.user_id == user.id,
                                             Vote.question_id == question_id if question_id else Vote.answer_id == answer_id))
-    if existing:  # undo previous vote
+    if existing:  # undo previous vote: reverse exactly what was applied
         target.votes_count -= existing.vote_type
         if owner:
-            owner.reputation -= REP[(kind, existing.vote_type)]
+            owner.reputation = max(1, owner.reputation - existing.rep_delta)
         same = existing.vote_type == vote_type
         db.delete(existing)
         db.flush()
         if same:  # clicking the same arrow again removes the vote
             return target.votes_count
-    db.add(Vote(user_id=user.id, question_id=question_id, answer_id=answer_id, vote_type=vote_type))
-    target.votes_count += vote_type
+    delta = 0
     if owner:
-        owner.reputation = max(1, owner.reputation + REP[(kind, vote_type)])
+        new = max(1, owner.reputation + REP[(kind, vote_type)])
+        delta, owner.reputation = new - owner.reputation, new
+    db.add(Vote(user_id=user.id, question_id=question_id, answer_id=answer_id, vote_type=vote_type, rep_delta=delta))
+    target.votes_count += vote_type
     db.flush()
     return target.votes_count
+
+
+def reverse_answer_reputation(db: Session, a: Answer) -> None:
+    """Undo reputation earned by an answer (votes + accepted bonus) before it is deleted."""
+    from app.models import User
+    if not a.user_id:
+        return
+    owner = db.get(User, a.user_id)
+    earned = db.scalar(select(func.coalesce(func.sum(Vote.rep_delta), 0)).where(Vote.answer_id == a.id)) or 0
+    q = db.get(Question, a.question_id)
+    if a.is_accepted and q and q.user_id != a.user_id:
+        earned += REP_ACCEPTED
+    owner.reputation = max(1, owner.reputation - earned)
+
+
+def reverse_question_reputation(db: Session, q: Question) -> None:
+    from app.models import User
+    for a in list(q.answers):
+        reverse_answer_reputation(db, a)
+    if q.user_id:
+        owner = db.get(User, q.user_id)
+        earned = db.scalar(select(func.coalesce(func.sum(Vote.rep_delta), 0)).where(Vote.question_id == q.id)) or 0
+        owner.reputation = max(1, owner.reputation - earned)

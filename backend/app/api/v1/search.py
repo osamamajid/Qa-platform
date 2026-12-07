@@ -2,10 +2,10 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user_optional, rate_limit
+from app.api.deps import get_current_user, get_current_user_optional, rate_limit
 from app.core.errors import AppError
 from app.database.session import get_db
-from app.models import Answer, Question, RelevanceJudgment, SearchQuery, User
+from app.models import Answer, Question, RelevanceJudgment, SearchQuery, SearchResult, User
 from app.schemas import FeedbackIn, SearchIn
 
 router = APIRouter(tags=["search"])
@@ -49,18 +49,25 @@ def search(data: SearchIn, request: Request, db: Session = Depends(get_db),
             "latency_ms": round(res["latency_ms"], 1), "cached": res["cached"], "results": results}
 
 
-@router.post("/search/{query_id}/feedback", status_code=201)
-def feedback(query_id: int, data: FeedbackIn, db: Session = Depends(get_db),
-             user: User | None = Depends(get_current_user_optional)):
-    if not db.get(SearchQuery, query_id) or not db.get(Question, data.question_id):
-        raise AppError("not_found", "Search or question not found", 404)
+@router.post("/search/{query_id}/feedback", status_code=201,
+             dependencies=[Depends(rate_limit("write", "write_rate_limit_per_minute"))])
+def feedback(query_id: int, data: FeedbackIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    sq = db.get(SearchQuery, query_id)
+    if not sq:
+        raise AppError("not_found", "Search not found", 404)
+    if sq.user_id is not None and sq.user_id != user.id:
+        raise AppError("forbidden", "You can only rate your own searches", 403)
+    shown = db.scalar(select(SearchResult.id).where(SearchResult.query_id == query_id,
+                                                   SearchResult.question_id == data.question_id))
+    if not shown:
+        raise AppError("not_in_results", "This question was not returned by that search", 400)
     grade = 3 if data.helpful else 0
     existing = db.scalar(select(RelevanceJudgment).where(
         RelevanceJudgment.query_id == query_id, RelevanceJudgment.candidate_question_id == data.question_id,
-        RelevanceJudgment.user_id == (user.id if user else None)))
+        RelevanceJudgment.user_id == user.id))
     if existing:
         existing.relevance_grade = grade
     else:
         db.add(RelevanceJudgment(query_id=query_id, candidate_question_id=data.question_id,
-                                 relevance_grade=grade, user_id=user.id if user else None))
+                                 relevance_grade=grade, user_id=user.id))
     return {"relevance_grade": grade}

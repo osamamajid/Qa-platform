@@ -39,6 +39,8 @@ def _resolve(request: Request, db: Session, check_csrf: bool) -> User | None:
     user = db.get(User, int(claims["sub"]))
     if not user or not user.is_active:
         return None
+    if user.tokens_valid_after and claims.get("iat", 0) < int(user.tokens_valid_after.timestamp()):
+        return None  # issued before a password reset
     request.state.token_claims = claims
     return user
 

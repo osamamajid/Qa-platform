@@ -45,6 +45,7 @@ class User(Base):
     role: Mapped[Role] = mapped_column(Enum(Role, name="role"), default=Role.user, server_default="user")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     email_verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    tokens_valid_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # sessions before this are revoked
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -120,6 +121,7 @@ class Vote(Base):
     question_id: Mapped[int | None] = mapped_column(ForeignKey("questions.id", ondelete="CASCADE"))
     answer_id: Mapped[int | None] = mapped_column(ForeignKey("answers.id", ondelete="CASCADE"))
     vote_type: Mapped[int] = mapped_column(Integer)
+    rep_delta: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # reputation actually applied
     created_at: Mapped[datetime] = _ts()
     __table_args__ = (
         CheckConstraint("(question_id IS NULL) <> (answer_id IS NULL)", name="ck_vote_one_target"),

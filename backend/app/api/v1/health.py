@@ -18,6 +18,7 @@ def health(request: Request):
     except Exception:
         redis_ok = "down"
     search = getattr(st, "search", None)
-    return {"status": "ok" if db == "ok" else "degraded", "db": db, "redis": redis_ok,
+    ready = bool(search and search.pipeline)
+    return {"status": "ok" if db == "ok" and ready else "degraded", "db": db, "redis": redis_ok,
             "model_version": search.model_version if search else None,
             "indexed_questions": search.indexed_count if search else 0}

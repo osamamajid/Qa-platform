@@ -30,7 +30,7 @@ function Overview() {
   if (d.isLoading) return <Spinner />;
   if (!d.data) return <Notice>{(d.error as Error)?.message}</Notice>;
   const x = d.data;
-  const cv = (x.active_model.metrics as any)?.cv_summary as Record<string, number> | undefined;
+  const cv = (x.active_model.metrics as any)?.holdout as Record<string, number> | undefined;
   return (
     <div className="space-y-10">
       <div className="grid grid-cols-2 gap-6 md:grid-cols-6">
@@ -57,7 +57,7 @@ function Overview() {
         <section>
           <h3 className="mb-3 font-semibold">النموذج الفعّال</h3>
           <p className="font-mono text-sm" dir="ltr">{x.active_model.version ?? "none"} · {x.index.questions_indexed} indexed</p>
-          {cv && <p className="mt-2 text-sm text-ink-soft">تقييم متقاطع على بيانات العرض: NDCG@10 = {cv["NDCG@10"]?.toFixed(3)}، MRR = {cv.MRR?.toFixed(3)}</p>}
+          {cv?.["NDCG@10"] != null && <p className="mt-2 text-sm text-ink-soft">على أسئلة اختبار لم يرها التدريب ({cv.queries}): NDCG@10 = {cv["NDCG@10"].toFixed(3)}، MRR = {cv.MRR?.toFixed(3)}</p>}
         </section>
         <section>
           <h3 className="mb-3 font-semibold">أكثر ما يُبحث عنه</h3>
@@ -98,13 +98,13 @@ function Models() {
         <thead className="border-b-2 border-ink text-start"><tr><th className="py-2 text-start">الإصدار</th><th className="text-start">النوع</th><th className="text-start">الحالة</th><th className="text-start">التقييم</th><th /></tr></thead>
         <tbody className="divide-y divide-line">
           {models.data?.map((m) => {
-            const ev = m.evaluation_metrics?.evaluation ?? m.evaluation_metrics?.cv_summary;
+            const ev = m.evaluation_metrics?.holdout;
             return (
               <tr key={m.id}>
                 <td className="py-3 font-mono" dir="ltr">{m.model_version}</td>
                 <td className="font-mono text-xs" dir="ltr">{m.model_type}</td>
                 <td><span className={`rounded-sm px-2 py-0.5 text-xs ${m.status === "active" ? "bg-accepted text-white" : m.status === "candidate" ? "bg-amber-wash text-amber" : "text-ink-faint"}`}>{{ active: "فعّال", candidate: "مرشّح", retired: "متقاعد" }[m.status]}</span></td>
-                <td className="font-mono text-xs" dir="ltr">{ev ? `NDCG@10 ${Number(ev["NDCG@10"]).toFixed(3)} · MRR ${Number(ev.MRR).toFixed(3)}` : "—"}</td>
+                <td className="font-mono text-xs" dir="ltr">{ev?.["NDCG@10"] != null ? `held-out NDCG@10 ${Number(ev["NDCG@10"]).toFixed(3)} · MRR ${Number(ev.MRR).toFixed(3)}` : "no held-out eval"}</td>
                 <td className="space-x-2 space-x-reverse text-end">
                   <Button variant="quiet" onClick={() => act.mutate({ id: m.id, op: "evaluate" })}>قيّم</Button>
                   {m.status !== "active" && <Button onClick={() => confirm(`تفعيل ${m.model_version} للبحث الحي؟`) && act.mutate({ id: m.id, op: "activate" })}>فعّل</Button>}

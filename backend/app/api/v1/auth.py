@@ -43,9 +43,27 @@ def register(data: RegisterIn, request: Request, response: Response, db: Session
 
 @router.post("/login", dependencies=[Depends(_auth_limit)])
 def login(data: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    st = request.app.state
+    fail_key = f"login_fail:{data.username.strip().lower()}"
+    try:
+        if int(st.redis.get(fail_key) or 0) >= st.settings.login_max_failures:
+            raise AppError("rate_limited", "Too many failed logins for this account; try again in 15 minutes", 429)
+    except AppError:
+        raise
+    except Exception:
+        pass
     u = db.scalar(select(User).where(or_(User.username == data.username, User.email == data.username.lower())))
     if not u or not verify_password(data.password, u.password_hash) or not u.is_active:
+        try:
+            st.redis.incr(fail_key)
+            st.redis.expire(fail_key, 15 * 60)
+        except Exception:
+            pass
         raise AppError("invalid_credentials", "Wrong username or password", 401)
+    try:
+        st.redis.delete(fail_key)
+    except Exception:
+        pass
     db.add(AuditLog(user_id=u.id, action="user.login"))
     return _issue(request, response, u)
 
@@ -67,11 +85,14 @@ def reset_request(data: ResetRequestIn, request: Request, db: Session = Depends(
         token, h = new_reset_token()
         db.add(PasswordResetToken(user_id=u.id, token_hash=h,
                                   expires_at=datetime.now(timezone.utc) + timedelta(minutes=30)))
-        if request.app.state.settings.smtp_host:
-            pass  # send via SMTP (configure SMTP_* env); not exercised in tests
+        s = request.app.state.settings
+        if s.smtp_host:
+            _send_reset_email(s, u.email, token)
+        elif s.environment != "production":
+            request.app.state.last_reset_token = token   # development only
+            log.warning("DEV ONLY (no SMTP): reset link %s/reset-password?token=%s", s.public_url, token)
         else:
-            request.app.state.last_reset_token = token
-            log.warning("SMTP not configured — password reset token for user %s: %s", u.id, token)
+            log.error("password reset requested but SMTP_HOST is not configured; no email sent")
     return {"ok": True}  # same answer whether or not the email exists
 
 
@@ -83,6 +104,27 @@ def reset_confirm(data: ResetConfirmIn, db: Session = Depends(get_db)):
     RegisterIn.strong(data.new_password)
     u = db.get(User, t.user_id)
     u.password_hash = hash_password(data.new_password)
-    t.used = True
+    u.tokens_valid_after = datetime.now(timezone.utc).replace(microsecond=0)  # log out every existing session
+    for other in db.scalars(select(PasswordResetToken).where(PasswordResetToken.user_id == u.id)):
+        other.used = True
     db.add(AuditLog(user_id=u.id, action="user.password_reset"))
     return {"ok": True}
+
+
+def _send_reset_email(s, to: str, token: str) -> None:
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["Subject"] = "استعادة كلمة المرور / Password reset"
+    msg["From"], msg["To"] = s.smtp_from, to
+    msg.set_content(f"لتعيين كلمة مرور جديدة افتح الرابط (صالح 30 دقيقة):\n"
+                    f"{s.public_url}/reset-password?token={token}\n\n"
+                    "If you did not ask for this, ignore this email.")
+    try:
+        with smtplib.SMTP(s.smtp_host, s.smtp_port, timeout=10) as smtp:
+            smtp.starttls()
+            if s.smtp_user:
+                smtp.login(s.smtp_user, s.smtp_password or "")
+            smtp.send_message(msg)
+    except Exception:
+        log.exception("failed to send password reset email")

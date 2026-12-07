@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 
 import numpy as np
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from ai_engine.inference import IndexedQuestion, SearchPipeline
@@ -25,6 +26,14 @@ from app.models import (Answer, AuditLog, ModelRegistry, ModelStatus, Question, 
                         QuestionStatus, RelevanceJudgment, SearchQuery, SearchResult)
 
 log = logging.getLogger("search")
+
+
+CTR_PRIOR = 5  # judgments of "virtual" zero relevance: a few votes cannot move ranking much
+
+
+def shrunk_ctr(grade_sum: float, n: int) -> float:
+    """Mean feedback grade in [0,1], shrunk toward 0 until many distinct users agree."""
+    return (grade_sum / 3) / (n + CTR_PRIOR) if n else 0.0
 
 
 class SearchService:
@@ -47,10 +56,7 @@ class SearchService:
             return self.generation
 
     def notify_changed(self) -> None:
-        try:
-            self.redis.incr(self.VERSION_KEY)
-        except Exception:
-            pass
+        self.bump_version()
         self.reindex()
 
     # ------------------------------------------------------------ models
@@ -59,11 +65,12 @@ class SearchService:
         known = set(db.scalars(select(ModelRegistry.model_version)))
         for meta_path in sorted(root.glob("*/meta.json")):
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if meta["version"] not in known:
-                db.add(ModelRegistry(model_name="hybrid-ranker", model_version=meta["version"],
-                                     model_type=f"siamese-{meta['backend']}+lambdamart",
-                                     model_path=str(meta_path.parent), status=ModelStatus.candidate,
-                                     evaluation_metrics=meta.get("metrics") or None))
+            if meta["version"] not in known:  # several workers may do this at once → ON CONFLICT
+                db.execute(pg_insert(ModelRegistry).values(
+                    model_name="hybrid-ranker", model_version=meta["version"],
+                    model_type=f"siamese-{meta['backend']}+lambdamart", model_path=str(meta_path.parent),
+                    status=ModelStatus.candidate, evaluation_metrics=meta.get("metrics") or None,
+                ).on_conflict_do_nothing(index_elements=["model_version"]))
         db.flush()
         if not db.scalar(select(ModelRegistry).where(ModelRegistry.status == ModelStatus.active)):
             newest = db.scalar(select(ModelRegistry).order_by(ModelRegistry.created_at.desc(), ModelRegistry.id.desc()))
@@ -80,34 +87,35 @@ class SearchService:
         if not m:
             log.error("no model bundle found in %s — run scripts/train.py", self.settings.model_dir)
             return
-        p = SearchPipeline.load(m.model_path)
+        self._swap(self._build(m.model_path, m.model_version), m.model_version)
+
+    def _build(self, path: str, version: str) -> SearchPipeline:
+        """Load and fully index a pipeline BEFORE it becomes visible to searches."""
+        p = SearchPipeline.load(path)
         p.candidate_limit = self.settings.candidate_limit
+        p.version = p.encoder.version = version
+        p._generation = self._index_into(p, version)
+        return p
+
+    def _swap(self, p: SearchPipeline, version: str) -> None:
         with self._lock:
-            self.pipeline, self.model_version = p, m.model_version
+            self.pipeline, self.model_version, self.generation = p, version, p._generation
         try:
-            self.redis.set(self.MODEL_KEY, m.model_version)
+            self.redis.set(self.MODEL_KEY, version)
         except Exception:
             pass
-        self.reindex()
 
     def activate(self, db: Session, model: ModelRegistry, user_id: int) -> None:
-        metrics = model.evaluation_metrics or {}
-        if "evaluation" not in metrics and "cv_summary" not in metrics:
-            raise AppError("not_evaluated", "Run an evaluation before activating this model", 409)
-        p = SearchPipeline.load(model.model_path)  # validate it loads BEFORE switching
+        holdout = (model.evaluation_metrics or {}).get("holdout") or {}
+        if holdout.get("NDCG@10") is None or not holdout.get("queries"):
+            raise AppError("not_evaluated", "This model has no held-out evaluation; it cannot be activated", 409)
+        p = self._build(model.model_path, model.model_version)  # validate + index BEFORE switching
         for other in db.scalars(select(ModelRegistry).where(ModelRegistry.status == ModelStatus.active)):
             other.status = ModelStatus.retired
         model.status = ModelStatus.active
         db.add(AuditLog(user_id=user_id, action="model.activate", target=model.model_version))
         db.commit()  # other workers read the registry when they see the Redis announcement
-        p.candidate_limit = self.settings.candidate_limit
-        with self._lock:
-            self.pipeline, self.model_version = p, model.model_version
-        try:
-            self.redis.set(self.MODEL_KEY, model.model_version)
-        except Exception:
-            pass
-        self.reindex()
+        self._swap(p, model.model_version)
 
     # ------------------------------------------------------------ index
     @property
@@ -127,38 +135,67 @@ class SearchService:
                                 [t.name for t in q.tags], q.language, q.votes_count, n or 0, bool(acc),
                                 q.duplicate_group) for q, n, acc, txt in rows]
 
+    def _store_embeddings(self, db: Session, vecs: dict[int, np.ndarray]) -> None:
+        for qid, v in vecs.items():  # concurrent workers may embed the same question → ON CONFLICT
+            db.execute(pg_insert(QuestionEmbedding).values(
+                question_id=qid, model_version=self.model_version or "", vector=np.asarray(v, np.float32).tobytes(),
+            ).on_conflict_do_nothing())
+
+    def _index_into(self, p: SearchPipeline, version: str) -> int:
+        """Index current DB content into pipeline p; returns the shared version it reflects."""
+        from ai_engine.preprocessing import semantic_text
+        shared = self._shared_version()          # read BEFORE loading so a concurrent write is not missed
+        with self.SessionLocal() as db:
+            qs = self._load_questions(db)
+            cached = {qid: np.frombuffer(vec, dtype=np.float32) for qid, vec in db.execute(
+                select(QuestionEmbedding.question_id, QuestionEmbedding.vector)
+                .where(QuestionEmbedding.model_version == version))}
+            missing = [q for q in qs if q.id not in cached]
+            if missing:
+                vecs = p.encoder.encode([semantic_text(f"{q.title} {q.body}".strip()) for q in missing])
+                new = {q.id: v for q, v in zip(missing, vecs)}
+                cached.update(new)
+                for qid, v in new.items():
+                    db.execute(pg_insert(QuestionEmbedding).values(
+                        question_id=qid, model_version=version, vector=np.asarray(v, np.float32).tobytes(),
+                    ).on_conflict_do_nothing())
+                db.commit()
+            p.index(qs, embeddings=cached)
+            p.ctr = self._ctr(db)
+        log.info("indexed %d questions (%d newly embedded) for model %s", len(qs), len(missing), version)
+        return shared
+
     def reindex(self) -> None:
         if not self.pipeline:
             return
-        t = time.perf_counter()
-        with self._lock, self.SessionLocal() as db:
-            qs = self._load_questions(db)
-            ver = self.model_version
-            cached = {qid: np.frombuffer(vec, dtype=np.float32) for qid, vec in db.execute(
-                select(QuestionEmbedding.question_id, QuestionEmbedding.vector)
-                .where(QuestionEmbedding.model_version == ver))}
-            missing = [q for q in qs if q.id not in cached]
-            if missing:
-                from ai_engine.preprocessing import semantic_text
-                vecs = self.pipeline.encoder.encode([semantic_text(f"{q.title} {q.body}".strip()) for q in missing])
-                for q, v in zip(missing, vecs):
-                    cached[q.id] = v
-                    db.merge(QuestionEmbedding(question_id=q.id, model_version=ver, vector=v.astype(np.float32).tobytes()))
-                db.commit()
-            self.pipeline.index(qs, embeddings=cached)
-            self.pipeline.ctr = self._ctr(db)
-            self.generation = self._shared_version()
-        log.info("indexed %d questions (%d newly embedded) in %.0f ms", len(qs), len(missing),
-                 (time.perf_counter() - t) * 1000)
+        with self._lock:
+            self.generation = self._index_into(self.pipeline, self.model_version)
+
+    @staticmethod
+    def invalidate_embeddings(db: Session, question_id: int) -> None:
+        """Title/body changed: drop cached vectors (all model versions) so they are re-encoded."""
+        db.execute(delete(QuestionEmbedding).where(QuestionEmbedding.question_id == question_id))
+
+    def bump_version(self) -> None:
+        try:
+            self.redis.incr(self.VERSION_KEY)
+        except Exception:
+            pass
 
     def _ctr(self, db: Session) -> dict[int, float]:
         """Historical relevance signal: mean feedback grade per question (0-1), from past searches only."""
-        rows = db.execute(select(RelevanceJudgment.candidate_question_id, func.avg(RelevanceJudgment.relevance_grade))
+        rows = db.execute(select(RelevanceJudgment.candidate_question_id, func.sum(RelevanceJudgment.relevance_grade),
+                                 func.count(func.distinct(RelevanceJudgment.user_id)))
                           .group_by(RelevanceJudgment.candidate_question_id)).all()
-        return {qid: float(avg) / 3 for qid, avg in rows}
+        return {qid: shrunk_ctr(float(total), int(n)) for qid, total, n in rows}
 
     # ------------------------------------------------------------ search
     def search(self, db: Session, query: str, top_k: int, user_id: int | None, category_id: int | None = None) -> dict:
+        if not self.pipeline:  # e.g. this worker lost a startup race or started before a model existed
+            try:
+                self.load_active()
+            except Exception:
+                log.exception("lazy model load failed")
         if not self.pipeline:
             raise AppError("model_not_ready", "Search model is not loaded yet", 503)
         t0 = time.perf_counter()
@@ -167,7 +204,7 @@ class SearchService:
         except Exception:
             shared_model = None
         if shared_model and shared_model != self.model_version:
-            self.load_active()   # another worker activated a new model
+            self.load_active()   # another worker activated a new model (built fully before swap)
         elif self._shared_version() != self.generation:
             self.reindex()
         key = "search:" + hashlib.sha256(
@@ -207,13 +244,14 @@ class SearchService:
         return {"query_id": sq.id, "latency_ms": sq.latency_ms, "cached": bool(cached), **payload}
 
     def evaluate(self, model: ModelRegistry) -> dict:
-        """Evaluate a bundle on labels currently in the DB (duplicate groups + user relevance judgments)."""
+        """In-sample check on duplicate-group labels in the DB (informational; activation uses the bundle's held-out metrics)."""
         from ai_engine.evaluation.metrics import mrr, ndcg_at
         from ai_engine.inference import grade
         p = SearchPipeline.load(model.model_path)
         with self.SessionLocal() as db:
             qs = self._load_questions(db)
         p.index(qs)
+        p.ctr = {}
         labelled = [q for q in qs if q.group and sum(1 for c in qs if c.group == q.group) > 1]
         nd, bins = [], []
         for q in labelled:

@@ -20,8 +20,9 @@ def verify_password(pw: str, hashed: str) -> bool:
 
 def create_access_token(user_id: int, role: str, secret: str, minutes: int) -> tuple[str, str, int]:
     jti = uuid.uuid4().hex
-    exp = datetime.now(timezone.utc) + timedelta(minutes=minutes)
-    token = jwt.encode({"sub": str(user_id), "role": role, "jti": jti, "exp": exp}, secret, algorithm="HS256")
+    now = datetime.now(timezone.utc)
+    token = jwt.encode({"sub": str(user_id), "role": role, "jti": jti, "iat": int(now.timestamp()),
+                        "exp": now + timedelta(minutes=minutes)}, secret, algorithm="HS256")
     return token, jti, minutes * 60
 
 

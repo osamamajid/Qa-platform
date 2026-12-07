@@ -21,7 +21,8 @@ def _reindex(request: Request, bg: BackgroundTasks, db: Session):
     db.commit()
     svc = getattr(request.app.state, "search", None)
     if svc:
-        bg.add_task(svc.notify_changed)
+        svc.bump_version()          # synchronous: every worker sees the change before the response
+        bg.add_task(svc.reindex)    # warm this worker's index in the background
 
 
 def _get_q(db, qid) -> Question:
@@ -85,6 +86,11 @@ def update_question(qid: int, data: QuestionUpdate, request: Request, bg: Backgr
                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     q = _get_q(db, qid)
     _can_edit(user, q.user_id)
+    if data.status is not None and data.status != q.status.value and not is_staff(user):
+        raise AppError("forbidden", "Only moderators can open or close questions", 403)
+    if (data.title is not None and data.title != q.title) or (data.body is not None and data.body != q.body):
+        from app.services.search_service import SearchService
+        SearchService.invalidate_embeddings(db, q.id)
     for f in ("title", "body", "category_id", "status"):
         v = getattr(data, f)
         if v is not None:
@@ -105,6 +111,7 @@ def delete_question(qid: int, request: Request, bg: BackgroundTasks, db: Session
     q = _get_q(db, qid)
     _can_edit(user, q.user_id)
     db.add(AuditLog(user_id=user.id, action="question.delete", target=str(qid)))
+    qa.reverse_question_reputation(db, q)
     db.delete(q)
     _reindex(request, bg, db)
     return Response(status_code=204)
@@ -161,6 +168,7 @@ def delete_answer(aid: int, request: Request, bg: BackgroundTasks, db: Session =
                   user: User = Depends(get_current_user)):
     a = _get_a(db, aid)
     _can_edit(user, a.user_id)
+    qa.reverse_answer_reputation(db, a)
     db.delete(a)
     _reindex(request, bg, db)
     return Response(status_code=204)

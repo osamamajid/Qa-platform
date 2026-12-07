@@ -121,7 +121,7 @@ def test_model_activation_reaches_other_workers(seeded):
     with st.SessionLocal() as s:
         cur = s.scalar(select(ModelRegistry).where(ModelRegistry.status == ModelStatus.active))
         new = ModelRegistry(model_name="hybrid-ranker", model_version="v-activation-test", model_type="bundle",
-                            model_path=cur.model_path, evaluation_metrics={"evaluation": {"NDCG@10": 0.5}})
+                            model_path=cur.model_path, evaluation_metrics={"holdout": {"NDCG@10": 0.5, "queries": 20}})
         s.add(new); s.flush()
         st.search.activate(s, new, user_id=None)
         s.commit()

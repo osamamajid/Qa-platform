@@ -98,9 +98,9 @@ def _model_out(m: ModelRegistry):
 
 
 @router.get("/models")
-def models(request: Request, db: Session = Depends(get_db), _: User = Depends(staff)):
+def models(request: Request, db: Session = Depends(get_db), user: User = Depends(staff)):
     request.app.state.search.sync_registry(db)
-    return [_model_out(m) for m in db.scalars(select(ModelRegistry).order_by(ModelRegistry.created_at.desc()))]
+    return [_model_out(m) | ({} if user.role == Role.admin else {"model_path": None}) for m in db.scalars(select(ModelRegistry).order_by(ModelRegistry.created_at.desc()))]
 
 
 def _get_model(db, mid) -> ModelRegistry:
@@ -144,15 +144,14 @@ def train_model(request: Request, user: User = Depends(admin_only)):
     def job():
         try:
             from ai_engine.data import Row
-            from ai_engine.inference import SearchPipeline
-            from ai_engine.data import make_group_folds
+            from scripts.train import train_rows
             with st.SessionLocal() as s:
                 qs = st.search._load_questions(s)
             rows = [Row(str(q.id), q.title, q.body, q.answer_text, q.category, q.language, q.tags, q.group or f"q{q.id}")
                     for q in qs]
-            folds = make_group_folds(rows, 5, 0)
-            p = SearchPipeline.train(rows, [i for f in folds[:4] for i in f], folds[4])
-            p.save(Path(st.settings.model_dir) / p.version, {"trained_from": "database", "questions": len(rows)})
+            p, holdout = train_rows(rows)
+            p.save(Path(st.settings.model_dir) / p.version, {"trained_from": "database", "questions": len(rows),
+                                                           "holdout": holdout})
             with st.SessionLocal() as s:
                 st.search.sync_registry(s)
                 s.add(AuditLog(user_id=user.id, action="model.train", target=p.version))
@@ -184,7 +183,7 @@ def upload_dataset(request: Request, file: UploadFile = File(...), db: Session =
             raise AppError("invalid_dataset", str(e), 400)
     n = import_rows(db, rows, owner=user)
     db.add(AuditLog(user_id=user.id, action="dataset.import", target=f"{file.filename}:{n}"))
-    db.flush()
+    db.commit()  # make rows visible before other sessions reindex
     request.app.state.search.notify_changed()
     return {**stats, "imported_questions": n}
 
