@@ -23,7 +23,8 @@ LightGBM · React 18 · TypeScript · Vite · Tailwind · Recharts · Docker Com
 - Duplicate check while typing a new question.
 - Admin: dashboard, analytics, search logs, users and roles, dataset upload, model registry, training a candidate model, evaluation, **explicit** activation (never automatic).
 - Experiments A–F, ablation, Arabic vs English breakdown, latency → [`docs/research.md`](docs/research.md).
-- 69 backend tests (unit + integration on real PostgreSQL and Redis) and 4 frontend tests.
+- 88 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
+- Every trained bundle stores its own **held-out** NDCG@10/MRR (20% of duplicate groups never seen in training); a model without them cannot be activated.
 
 ## Measured results (synthetic demo data — not a benchmark)
 
@@ -101,6 +102,7 @@ A licensed real source: the Stack Exchange data dump (CC BY-SA) with its "duplic
 - **Docker images were not built here** (no Docker daemon in the build sandbox); `docker compose config` validates both files. Run the commands above on a machine with Docker.
 - The whole corpus is re-indexed in memory after a write. That's fine for tens of thousands of questions; for millions, move BM25 to OpenSearch and vectors to pgvector/FAISS (the `DenseIndex` and `BM25Index` classes are the swap points).
 - Training and evaluation jobs run in background threads of the API process. Use a separate worker for big datasets.
-- Email sending is not wired (without `SMTP_HOST`, reset tokens go to the backend log). There's no rich-text editor; plain text with ``` code blocks only.
+- Password-reset emails need `SMTP_HOST` (plus `SMTP_USER`/`SMTP_PASSWORD`/`PUBLIC_URL`). Without it, development logs the link; production sends nothing and logs an error. Email address verification is not implemented. There's no rich-text editor; plain text with ``` code blocks only.
+- Known minor gaps (from the final review, deferred): invalid ids can return 500 instead of 422, CSV import doesn't handle multi-line quoted fields, short Latin terms like "C#" or "IT" are dropped by the lexical tokenizer, there's no minimum relevance cutoff, and related-question lookups are counted in search analytics.
 
 Docs: [architecture](docs/architecture.md) · [database](docs/database.md) · [API](docs/api.md) · [research](docs/research.md)
