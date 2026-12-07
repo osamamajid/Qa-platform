@@ -23,7 +23,7 @@ LightGBM · React 18 · TypeScript · Vite · Tailwind · Recharts · Docker Com
 - Duplicate check while typing a new question.
 - Admin: dashboard, analytics, search logs, users and roles, dataset upload, model registry, training a candidate model, evaluation, **explicit** activation (never automatic).
 - Experiments A–F, ablation, Arabic vs English breakdown, latency → [`docs/research.md`](docs/research.md).
-- 109 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
+- 110 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
 - Queries with no word or character overlap with any stored question are flagged `low_confidence`, and the UI says the results may be unrelated (a hard cutoff was measured and rejected: it hid real dialect questions).
 - Background training/evaluation jobs report running/done/failed with the error in **Admin → Models**.
 - Every trained bundle stores its own **held-out** NDCG@10/MRR (20% of duplicate groups never seen in training); a model without them cannot be activated.
@@ -40,6 +40,36 @@ LightGBM · React 18 · TypeScript · Vite · Tailwind · Recharts · Docker Com
 
 Search latency on one CPU thread: mean 5 ms, P95 7 ms. Full tables, ablation and error analysis are in `docs/research.md`.
 **The demo set has only 128 questions in 32 groups**, so these numbers show that the pipeline works; they don't predict real-world quality.
+
+## Real benchmark: NSURL-2019 Task 8 (Arabic question similarity, Mawdoo3)
+
+10,432 Arabic questions from 11,997 human-labeled pairs (train split; the official test labels are not public).
+Duplicate groups are the connected components of the "same meaning" pairs. Same protocol as above (5-fold CV,
+grouped), 300 sampled queries per fold. Full report: [`docs/research_nsurl.md`](docs/research_nsurl.md).
+
+| Pipeline | NDCG@10 | MRR | Recall@50 |
+|---|---|---|---|
+| C: BM25 + TF-IDF | 0.740 | 0.737 | 0.967 |
+| D: Siamese only | 0.800 | 0.807 | 0.946 |
+| F: + Siamese + LambdaMART | 0.850 | 0.852 | 0.967 |
+| F + Siamese as a 3rd candidate source (default) | **0.858** | **0.858** | 0.979 |
+
+With real training data the Siamese network is the strongest single signal (removing it from LambdaMART:
+0.850 → 0.777). Pair classification on held-out pairs: F1 0.899 with the Siamese cosine (these pairs skew
+positive because negatives that cross folds are excluded, so the number is not comparable to the shared-task leaderboard).
+
+The production bundle can be trained on it:
+
+```bash
+git clone --depth 1 https://github.com/AliOsm/semantic-question-similarity /tmp/sqs   # contains data_dir/train.csv
+python backend/scripts/import_nsurl.py /tmp/sqs/data_dir/train.csv                   # → data/raw/nsurl2019_*.jsonl
+python backend/scripts/train.py --extra-data data/raw/nsurl2019_q2q.jsonl            # held-out NDCG@10 ≈ 0.84
+python backend/scripts/evaluate.py --data data/raw/nsurl2019_q2q.jsonl --pairs data/raw/nsurl2019_pairs.jsonl \
+       --max-queries 300 --out docs/research_nsurl.md --json data/evaluation/results_nsurl.json
+```
+
+NSURL is Modern Standard Arabic: Iraqi or other dialect questions still need dialect examples of their own.
+Cite: Seelawi et al., *NSURL-2019 Task 8: Semantic Question Similarity in Arabic*, ACL Anthology 2019.nsurl-1.1.
 
 ## Quick start without Docker (Linux)
 
@@ -99,7 +129,7 @@ A licensed real source: the Stack Exchange data dump (CC BY-SA) with its "duplic
 ## Limitations (honest list)
 
 - **Demo data is synthetic and tiny.** Real evaluation needs real labeled data (see above).
-- **The offline Siamese model is weak on its own** (experiment D, NDCG@10 0.144). It helps as a feature and as an extra candidate source, but a pretrained multilingual encoder is the main planned improvement. In the build environment huggingface.co was blocked, so the `sbert` path is implemented but **untested here**.
+- **On the tiny demo set the offline Siamese model is weak on its own** (experiment D, NDCG@10 0.144); trained on NSURL-2019 it becomes the strongest signal (D = 0.800). A pretrained multilingual encoder should improve English↔Arabic and dialect matching further. In the build environment huggingface.co was blocked, so the `sbert` path is implemented but **untested here**.
 - **Stage-1 recall is the bottleneck** (about 40% of true duplicates never reach the top 50), mostly cross-language pairs.
 - **Docker images were not built here** (no Docker daemon in the build sandbox); `docker compose config` validates both files. Run the commands above on a machine with Docker.
 - The whole corpus is re-indexed in memory after a write. That's fine for tens of thousands of questions; for millions, move BM25 to OpenSearch and vectors to pgvector/FAISS (the `DenseIndex` and `BM25Index` classes are the swap points).

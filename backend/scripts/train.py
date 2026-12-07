@@ -45,12 +45,16 @@ def train_rows(rows, backend="hashing", sbert_model=None, epochs=20, verbose=Fal
     return p, heldout_metrics(p, folds[4])
 
 
-def train_bundle(data: str, out_root: str, backend="hashing", sbert_model=None, epochs=20, log=print) -> dict:
-    rows, stats = clean(load_dataset(data))
+def train_bundle(data: str, out_root: str, backend="hashing", sbert_model=None, epochs=20, log=print,
+                 extra_data: list[str] | None = None) -> dict:
+    rows = load_dataset(data)
+    for extra in extra_data or []:   # e.g. NSURL-2019 pairs → more paraphrase examples for the Siamese
+        rows += load_dataset(extra)
+    rows, stats = clean(rows)
     p, holdout = train_rows(rows, backend, sbert_model, epochs, verbose=log is print)
     imp = p.ranker.feature_importance()
     out = Path(out_root) / p.version
-    metrics = {"dataset": Path(data).name, "dataset_version": dataset_version(data), **stats,
+    metrics = {"dataset": " + ".join([Path(data).name] + [Path(x).name for x in extra_data or []]), "dataset_version": dataset_version(data), **stats,
                "siamese_backend": backend, "holdout": holdout, "top_features": dict(list(imp.items())[:8])}
     p.save(out, metrics)
     log(f"saved bundle {p.version} → {out}")
@@ -64,6 +68,7 @@ if __name__ == "__main__":
     ap.add_argument("--backend", default="hashing", choices=["hashing", "sbert"])
     ap.add_argument("--sbert-model", default="sentence-transformers/paraphrase-multilingual-mpnet-base-v2")
     ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--extra-data", action="append", default=[], help="more training files (repeatable)")
     a = ap.parse_args()
-    r = train_bundle(a.data, a.out, a.backend, a.sbert_model, a.epochs)
+    r = train_bundle(a.data, a.out, a.backend, a.sbert_model, a.epochs, extra_data=a.extra_data)
     print(json.dumps(r, ensure_ascii=False, indent=2))
