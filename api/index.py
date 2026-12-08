@@ -10,6 +10,7 @@ os.environ.setdefault("AUTO_MIGRATE", "1")
 os.environ.setdefault("SEED_DEMO_DATA", "1")
 os.environ.setdefault("MODEL_DIR", str(ROOT / "models" / "bundles"))
 os.environ.setdefault("REDIS_URL", "")
+os.environ.setdefault("FAISS_OPT_LEVEL", "generic")    # skip probing AVX variants on cold start
 os.environ.setdefault("ENVIRONMENT", "production")   # secure cookies; JWT secret generated and kept in the DB
 
 from app.main import create_app  # noqa: E402

@@ -14,7 +14,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
-    db_secret = settings.serverless and settings.auto_migrate and _weak_secret(settings.jwt_secret)
+    db_secret = settings.auto_migrate and _weak_secret(settings.jwt_secret)
     if db_secret:
         settings.jwt_secret = ""   # generated (once) and stored in the database during startup
     else:
@@ -26,6 +26,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         if not settings.serverless:          # serverless instances initialise at import time instead
             _init_state(app, settings)
+            if db_secret:
+                _check_production(settings)
         yield
         if not settings.serverless:
             app.state.SessionLocal.kw["bind"].dispose()
@@ -45,11 +47,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        allow_headers=["Content-Type", "X-CSRF-Token"])
     install_error_handlers(app)
     _include_routers(app)
+    if settings.frontend_dist:
+        _mount_frontend(app, settings.frontend_dist)
     if settings.serverless:
         _init_state(app, settings)
         if db_secret:
             _check_production(settings)   # the stored secret must now be loaded
     return app
+
+
+def _mount_frontend(app: FastAPI, dist: str) -> None:
+    """Serve the React build: hashed assets with long caching, every other non-API path → index.html."""
+    from pathlib import Path
+
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+
+    root = Path(dist).resolve()
+    index = root / "index.html"
+
+    class CachedStatic(StaticFiles):
+        async def get_response(self, path, scope):
+            resp = await super().get_response(path, scope)
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return resp
+
+    if (root / "assets").is_dir():
+        app.mount("/assets", CachedStatic(directory=root / "assets"), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str):
+        if path.startswith("api/"):
+            from app.core.errors import AppError
+            raise AppError("not_found", "Not Found", 404)
+        f = (root / path).resolve()
+        if path and f.is_file() and root in f.parents:   # favicon etc.; never outside dist
+            return FileResponse(f)
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
 
 def _check_production(settings: Settings) -> None:

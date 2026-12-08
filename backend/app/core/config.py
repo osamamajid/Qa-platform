@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     seed_demo_data: bool = False
     serverless: bool = False      # Vercel/Lambda: no lifespan events, no idle DB pool, optional Redis
     auto_migrate: bool = False    # run Alembic migrations (and the demo seed if enabled) at startup
+    frontend_dist: str | None = None  # serve the built React app from this folder (single-service deploys)
 
     @model_validator(mode="before")
     @classmethod

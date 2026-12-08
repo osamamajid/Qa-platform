@@ -26,7 +26,7 @@ LightGBM · PyTorch + sentence-transformers (training only) · React 18 · TypeS
 - Duplicate check while typing a new question.
 - Admin: dashboard, analytics, search logs, users and roles, dataset upload, model registry, training a candidate model, evaluation, **explicit** activation (never automatic).
 - Experiments A–F, ablation, Arabic vs English breakdown, latency → [`docs/research.md`](docs/research.md).
-- 136 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
+- 138 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
 - Queries with no word or character overlap with any stored question are flagged `low_confidence`, and the UI says the results may be unrelated (a hard cutoff was measured and rejected: it hid real dialect questions).
 - Background training/evaluation jobs report running/done/failed with the error in **Admin → Models**.
 - Every trained bundle stores its own **held-out** NDCG@10/MRR (20% of duplicate groups never seen in training); a model without them cannot be activated.
@@ -98,6 +98,14 @@ cd ../frontend && npm install && npm run dev    # http://localhost:5173 (proxies
 ```
 
 Run tests: `cd backend && pytest -q` (starts the local PostgreSQL/Redis automatically) and `cd frontend && npm test`.
+
+## One-service deployment (Railway or any Docker host)
+
+The root `Dockerfile` builds the React app and serves it from FastAPI on the same origin (`FRONTEND_DIST`);
+`railway.json` points Railway at it with a health check on `/api/v1/health`. On first start the container
+runs the migrations, loads the demo questions, and generates and stores the JWT key. Only `DATABASE_URL` is
+needed (Railway's PostgreSQL provides it); `ADMIN_PASSWORD` optionally creates the `admin` account.
+Memory: ~310 MB.
 
 ## Free deployment on Vercel (frontend + backend in one project, no card)
 
