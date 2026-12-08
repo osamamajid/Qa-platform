@@ -5,7 +5,17 @@ node_modules/
 dist/
 .env
 .pytest_cache/
-models/bundles/*/
+models/bundles/*
 !models/bundles/.gitkeep
+# the production model ships with the repo (INT8 ONNX encoder + LambdaMART, ~9 MB)
+!models/bundles/20261207-115536-onnx-int8/
+models/bundles/20261207-115536-onnx-int8/*
+!models/bundles/20261207-115536-onnx-int8/encoder.int8.onnx
+!models/bundles/20261207-115536-onnx-int8/lambdamart.txt
+!models/bundles/20261207-115536-onnx-int8/meta.json
 data/evaluation/*.json
 data/raw/nsurl2019_*
+.netlify/
+.env
+.env.*
+!.env.example

@@ -1,0 +1,56 @@
+# Render Blueprint: API (free web service) + PostgreSQL (free) + Key Value (free, Redis-compatible).
+# Dashboard → New → Blueprint → pick this repo. You will be asked for ADMIN_PASSWORD (your admin login).
+services:
+  - type: web
+    name: qa-platform-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt   # inference-only: ONNX Runtime + FAISS, no PyTorch
+    startCommand: >-
+      cd backend &&
+      alembic upgrade head &&
+      python scripts/seed_demo.py &&
+      uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.5"
+      - key: ENVIRONMENT
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: MODEL_DIR
+        value: ../models/bundles
+      - key: ONNX_THREADS
+        value: "1"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGINS
+        value: https://qa-platform-osama.netlify.app
+      - key: PUBLIC_URL
+        value: https://qa-platform-osama.netlify.app
+      - key: DATABASE_URL
+        fromDatabase:
+          name: qa-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: qa-cache
+          property: connectionString
+
+  - type: keyvalue
+    name: qa-cache
+    plan: free
+    ipAllowList: []          # internal connections only
+    maxmemoryPolicy: noeviction
+
+databases:
+  - name: qa-db
+    plan: free
+    databaseName: qa
+    user: qa

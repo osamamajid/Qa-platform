@@ -1,0 +1,66 @@
+{
+  "version": "20261207-115536-onnx-int8",
+  "checksum": "f2611aff3b36",
+  "backend": "onnx-hashing",
+  "features": [
+    "bm25",
+    "bm25_rank",
+    "tfidf",
+    "tfidf_rank",
+    "dense",
+    "dense_rank",
+    "rrf",
+    "in_both_lexical",
+    "siamese",
+    "siamese_rank",
+    "title_word_cos",
+    "title_char_cos",
+    "answer_sim",
+    "word_jaccard",
+    "char3_jaccard",
+    "keyword_match",
+    "q_len",
+    "len_ratio",
+    "lang_match",
+    "category_match",
+    "tag_overlap",
+    "answer_count",
+    "has_accepted",
+    "votes",
+    "historical_ctr"
+  ],
+  "candidate_limit": 50,
+  "use_dense": true,
+  "metrics": {
+    "dataset": "demo_topics.json + nsurl2019_q2q.jsonl",
+    "dataset_version": "174ea081146a",
+    "input": 10560,
+    "kept": 10560,
+    "exact_duplicates_dropped": 0,
+    "siamese_backend": "hashing",
+    "holdout": {
+      "queries": 1538,
+      "NDCG@10": 0.836078186429668,
+      "MRR": 0.837204574070634,
+      "split": "20% of duplicate groups never seen in training"
+    },
+    "top_features": {
+      "rrf": 81979.45124265552,
+      "siamese_rank": 38022.959982320666,
+      "tfidf_rank": 11681.006569504738,
+      "dense": 9914.276030108449,
+      "dense_rank": 8151.310740539804,
+      "title_char_cos": 4327.509778052568,
+      "len_ratio": 2395.860546529293,
+      "siamese": 2036.9409784153104
+    },
+    "runtime": {
+      "latency_ms_median": 7.77,
+      "latency_ms_p95": 9.93,
+      "index_seconds": 1.68,
+      "encoder_mb": 8.0
+    }
+  },
+  "encoder_file": "encoder.int8.onnx",
+  "exported_from": "20261207-115536"
+}
