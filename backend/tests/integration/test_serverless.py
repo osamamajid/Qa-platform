@@ -92,7 +92,8 @@ def test_vercel_entrypoint_exposes_asgi_app(monkeypatch, fresh_db_url, settings)
     root = Path(__file__).resolve().parents[3]
     for k, v in {"DATABASE_URL": fresh_db_url, "REDIS_URL": "", "SERVERLESS": "1", "AUTO_MIGRATE": "1",
                  "SEED_DEMO_DATA": "1", "JWT_SECRET": "s" * 40, "COOKIE_SECURE": "true",
-                 "MODEL_DIR": str(settings.model_dir)}.items():
+                 "MODEL_DIR": str(settings.model_dir), "ENVIRONMENT": "production",
+                 "FAISS_OPT_LEVEL": "generic"}.items():   # every key api/index.py sets → restored after the test
         monkeypatch.setenv(k, v)
     monkeypatch.syspath_prepend(str(root))
     sys.modules.pop("api.index", None)
