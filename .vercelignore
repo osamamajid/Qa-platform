@@ -1,0 +1,9 @@
+frontend/node_modules
+backend/tests
+docs
+data/raw/nsurl2019_*
+data/evaluation
+models/bundles/*
+!models/bundles/20261207-115536-onnx-int8
+**/__pycache__
+.superpowers

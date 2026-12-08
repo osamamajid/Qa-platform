@@ -26,7 +26,7 @@ LightGBM · PyTorch + sentence-transformers (training only) · React 18 · TypeS
 - Duplicate check while typing a new question.
 - Admin: dashboard, analytics, search logs, users and roles, dataset upload, model registry, training a candidate model, evaluation, **explicit** activation (never automatic).
 - Experiments A–F, ablation, Arabic vs English breakdown, latency → [`docs/research.md`](docs/research.md).
-- 122 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
+- 136 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
 - Queries with no word or character overlap with any stored question are flagged `low_confidence`, and the UI says the results may be unrelated (a hard cutoff was measured and rejected: it hid real dialect questions).
 - Background training/evaluation jobs report running/done/failed with the error in **Admin → Models**.
 - Every trained bundle stores its own **held-out** NDCG@10/MRR (20% of duplicate groups never seen in training); a model without them cannot be activated.
@@ -98,6 +98,22 @@ cd ../frontend && npm install && npm run dev    # http://localhost:5173 (proxies
 ```
 
 Run tests: `cd backend && pytest -q` (starts the local PostgreSQL/Redis automatically) and `cd frontend && npm test`.
+
+## Free deployment on Vercel (frontend + backend in one project, no card)
+
+`vercel.json` builds the React app and serves the FastAPI backend as one Python function (`api/index.py`) on the
+same domain. On a cold start the function runs the Alembic migrations and the demo seed under a PostgreSQL advisory
+lock, generates the JWT signing key once and keeps it in the database, and loads the INT8 ONNX model
+(~450 MB of dependencies, under Vercel's 500 MB Python limit; no PyTorch).
+
+1. vercel.com → **Add New → Project → Import** this GitHub repository (settings come from `vercel.json`).
+2. In the project: **Storage → Create Database → Neon (Postgres, free)** → connect to all environments.
+   It provides `DATABASE_URL`/`POSTGRES_URL`; the app reads either.
+3. Optional: **Settings → Environment Variables → `ADMIN_PASSWORD`** to create the `admin` account, then **Redeploy**.
+
+Without Redis the app keeps rate limits, the search cache and job status per instance (everything durable is in
+PostgreSQL). Model training/evaluation jobs need a machine with PyTorch; use `scripts/train.py` + `export_onnx.py`
+locally and commit the new bundle.
 
 ## Docker
 

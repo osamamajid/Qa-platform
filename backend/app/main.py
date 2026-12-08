@@ -14,20 +14,21 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
-    if settings.environment == "production":
-        if len(settings.jwt_secret) < 32 or settings.jwt_secret == "change-me":
-            raise RuntimeError("JWT_SECRET must be set to a random value of at least 32 characters in production")
-        if not settings.cookie_secure:
-            raise RuntimeError("COOKIE_SECURE must be true in production (serve over HTTPS)")
+    db_secret = settings.serverless and settings.auto_migrate and _weak_secret(settings.jwt_secret)
+    if db_secret:
+        settings.jwt_secret = ""   # generated (once) and stored in the database during startup
+    else:
+        _check_production(settings)
+    if settings.environment == "production" and not settings.cookie_secure:
+        raise RuntimeError("COOKIE_SECURE must be true in production (serve over HTTPS)")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.settings = settings
-        app.state.SessionLocal = make_sessionmaker(settings.database_url)
-        app.state.redis = redis.Redis.from_url(settings.redis_url, decode_responses=True)
-        _startup_hook(app)
+        if not settings.serverless:          # serverless instances initialise at import time instead
+            _init_state(app, settings)
         yield
-        app.state.SessionLocal.kw["bind"].dispose()
+        if not settings.serverless:
+            app.state.SessionLocal.kw["bind"].dispose()
 
     app = FastAPI(title="QA Hybrid Search API", version="1.0.0", lifespan=lifespan,
                   docs_url="/api/docs", openapi_url="/api/openapi.json")
@@ -44,7 +45,87 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        allow_headers=["Content-Type", "X-CSRF-Token"])
     install_error_handlers(app)
     _include_routers(app)
+    if settings.serverless:
+        _init_state(app, settings)
+        if db_secret:
+            _check_production(settings)   # the stored secret must now be loaded
     return app
+
+
+def _check_production(settings: Settings) -> None:
+    if settings.environment != "production":
+        return
+    if _weak_secret(settings.jwt_secret):
+        raise RuntimeError("JWT_SECRET must be set to a random value of at least 32 characters in production")
+    if not settings.cookie_secure:
+        raise RuntimeError("COOKIE_SECURE must be true in production (serve over HTTPS)")
+
+
+def _weak_secret(secret: str) -> bool:
+    return len(secret or "") < 32 or secret == "change-me"
+
+
+def _init_state(app: FastAPI, settings: Settings) -> None:
+    app.state.settings = settings
+    app.state.SessionLocal = make_sessionmaker(settings.database_url, serverless=settings.serverless)
+    if settings.redis_url:
+        app.state.redis = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+    else:
+        from app.core.memory_redis import MemoryRedis
+        app.state.redis = MemoryRedis()
+    if settings.auto_migrate:
+        _migrate_and_seed(settings)
+    _startup_hook(app)
+
+
+MIGRATION_LOCK = 7_412_390  # pg_advisory_lock key: one instance migrates/seeds, the others wait
+
+
+def _migrate_and_seed(settings: Settings) -> None:
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import NullPool
+    root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+    eng = create_engine(settings.database_url, poolclass=NullPool, connect_args={"prepare_threshold": None})
+    with eng.connect() as lock:
+        lock.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MIGRATION_LOCK})
+        try:
+            command.upgrade(cfg, "head")
+            if not settings.jwt_secret:
+                settings.jwt_secret = _shared_secret(eng, "jwt_secret")
+            if settings.seed_demo_data:
+                import sys
+                sys.path.insert(0, str(root))
+                from scripts.seed_demo import seed
+                with Session(eng) as s:
+                    n = seed(s)
+                    s.commit()
+                logging.getLogger("app").info("demo seed: %d new questions", n)
+        finally:
+            lock.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MIGRATION_LOCK})
+            lock.commit()
+    eng.dispose()
+
+
+def _shared_secret(eng, key: str) -> str:
+    """Read the secret, creating a random one on first boot (caller holds the migration lock)."""
+    import secrets
+
+    from sqlalchemy import text
+    with eng.begin() as c:
+        v = c.scalar(text("SELECT value FROM app_secrets WHERE key = :k"), {"k": key})
+        if not v:
+            v = secrets.token_urlsafe(48)
+            c.execute(text("INSERT INTO app_secrets (key, value) VALUES (:k, :v)"), {"k": key, "v": v})
+            logging.getLogger("app").warning("generated and stored a new %s (no env value set)", key)
+        return v
 
 
 def _include_routers(app: FastAPI) -> None:
@@ -62,4 +143,13 @@ def _startup_hook(app: FastAPI) -> None:
         logging.getLogger("app").exception("search model failed to load; search returns 503 until fixed")
 
 
-app = None if __name__ == "__main__" else create_app()  # uvicorn app.main:app
+_app = None
+
+
+def __getattr__(name):  # `uvicorn app.main:app` builds the app on first access, not at import
+    global _app
+    if name == "app":
+        if _app is None:
+            _app = create_app()
+        return _app
+    raise AttributeError(name)

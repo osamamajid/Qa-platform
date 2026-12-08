@@ -1,0 +1,21 @@
+# Python dependencies of the Vercel function (api/index.py). Identical to backend/requirements.txt
+# (a test keeps them in sync). Inference only: ONNX Runtime + FAISS, no PyTorch.
+fastapi==0.165.2
+uvicorn[standard]==0.54.0
+pydantic==2.13.5
+pydantic-settings==2.16.4
+email-validator==2.4.0
+python-multipart==0.0.32
+SQLAlchemy==2.1.10
+alembic==1.20.1
+psycopg[binary]==3.3.9
+redis==8.2.0
+bcrypt==5.1.0
+PyJWT==2.15.0
+numpy==2.5.3
+scikit-learn==1.9.1
+scipy==1.18.1
+onnxruntime==1.29.0
+faiss-cpu==1.16.1
+tokenizers==0.23.3
+lightgbm==4.7.0

@@ -5,8 +5,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 
-def make_sessionmaker(url: str) -> sessionmaker:
-    engine = create_engine(url, pool_pre_ping=True, pool_size=10, max_overflow=10)
+def make_sessionmaker(url: str, serverless: bool = False) -> sessionmaker:
+    if serverless:
+        # frozen/short-lived instances must not hold idle connections; transaction poolers
+        # (pgbouncer, Supabase/Neon poolers) do not support server-side prepared statements
+        from sqlalchemy.pool import NullPool
+        engine = create_engine(url, poolclass=NullPool, connect_args={"prepare_threshold": None})
+    else:
+        engine = create_engine(url, pool_pre_ping=True, pool_size=10, max_overflow=10)
     return sessionmaker(engine, expire_on_commit=False)
 
 

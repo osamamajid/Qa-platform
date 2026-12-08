@@ -1,6 +1,9 @@
 from typing import Annotated
 
-from pydantic import field_validator
+import os
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -31,15 +34,34 @@ class Settings(BaseSettings):
     public_url: str = "http://localhost:5173"
     login_max_failures: int = 5          # per account per 15 minutes
     seed_demo_data: bool = False
+    serverless: bool = False      # Vercel/Lambda: no lifespan events, no idle DB pool, optional Redis
+    auto_migrate: bool = False    # run Alembic migrations (and the demo seed if enabled) at startup
+
+    @model_validator(mode="before")
+    @classmethod
+    def _platform_database_url(cls, data):
+        """Vercel's Neon/Supabase integrations provide POSTGRES_URL instead of DATABASE_URL."""
+        if isinstance(data, dict) and not data.get("database_url") and not os.environ.get("DATABASE_URL"):
+            for name in ("POSTGRES_URL", "POSTGRES_PRISMA_URL", "DATABASE_URL_UNPOOLED"):
+                if os.environ.get(name):
+                    data = {**data, "database_url": os.environ[name]}
+                    break
+        return data
 
     @field_validator("database_url")
     @classmethod
     def _psycopg3(cls, v: str) -> str:
-        """Hosting platforms (Render, Heroku, Supabase) give postgres:// URLs; use the psycopg 3 driver."""
+        """Hosting platforms give postgres:// URLs; use the psycopg 3 driver and drop query
+        parameters libpq does not understand (e.g. Supabase's supa=…, pgbouncer=true)."""
         for prefix in ("postgres://", "postgresql://"):
             if v.startswith(prefix):
-                return "postgresql+psycopg://" + v[len(prefix):]
-        return v
+                v = "postgresql+psycopg://" + v[len(prefix):]
+                break
+        parts = urlsplit(v)
+        keep = {"sslmode", "sslrootcert", "sslcert", "sslkey", "connect_timeout", "application_name",
+                "options", "target_session_attrs", "channel_binding", "gssencmode"}
+        q = [(k, val) for k, val in parse_qsl(parts.query) if k in keep]
+        return urlunsplit(parts._replace(query=urlencode(q)))
 
     @field_validator("cors_origins", mode="before")
     @classmethod
