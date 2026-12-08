@@ -38,3 +38,11 @@ def test_empty_and_symbols_only():
 def test_stopwords_match_after_normalization():
     toks = lexical_tokens("كيف اضبط الجدار الناري على السيرفر إلى متى")
     assert "علي" not in toks and "الي" not in toks and "متي" not in toks
+
+
+def test_content_keywords_drop_generic_question_words():
+    from ai_engine.preprocessing import content_keywords
+    assert set(content_keywords("best football team")) == {"football", "team"}
+    assert set(content_keywords("how to fix blue screen on windows")) == {"blue", "screen", "windows"}
+    assert "tcp" in content_keywords("ما هو الفرق بين TCP و UDP")
+    assert content_keywords("الفرق طريقة افضل مشكلة how best fix") == []

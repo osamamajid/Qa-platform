@@ -4,6 +4,7 @@ Two separate configurations, as required:
 - lexical_tokens(): for BM25/TF-IDF — normalized, stopwords removed, light Arabic stemming.
 - semantic_text():  for the Siamese encoder — normalized only, stopwords KEPT.
 """
+from functools import lru_cache
 import math
 import re
 import unicodedata
@@ -82,6 +83,26 @@ def detect_language(text: str) -> str:
         return "en"
     r = ar / (ar + la)
     return "ar" if r > 0.7 else "en" if r < 0.3 else "mixed"
+
+
+# Words that say what kind of question it is, not what it is about. Sharing only these with a
+# result is no evidence the result is on topic ("best football team" → "Best state management…").
+_GENERIC = """
+best fix how way ways good better problem problems issue issues use using difference between make get
+work works solve help new correct right simple easy
+افضل احسن الفرق فرق طريقة طريقه مشكلة مشكله مشاكل حل احل اسوي اعمل استخدم استخدام شلون شنو ليش
+كيفية افضل جيد صحيح سهل جديد
+"""
+
+
+def content_keywords(text: str, k: int = 5, df: dict[str, int] | None = None, n_docs: int = 1) -> list[str]:
+    """extract_keywords without the generic question words."""
+    return [t for t in extract_keywords(text, k + 5, df, n_docs) if t not in _generic_words()][:k]
+
+
+@lru_cache(maxsize=1)
+def _generic_words() -> frozenset:
+    return frozenset(t for w in _GENERIC.split() for t in lexical_tokens(w))
 
 
 def extract_keywords(text: str, k: int = 5, df: dict[str, int] | None = None, n_docs: int = 1) -> list[str]:

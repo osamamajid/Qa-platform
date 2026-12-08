@@ -5,6 +5,7 @@ query → preprocess → BM25 top-N ∥ TF-IDF top-N (∥ dense top-N) → fusio
 """
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ai_engine.data import Row, hard_negatives
-from ai_engine.preprocessing import char_ngrams, detect_language, extract_keywords, lexical_tokens
+from ai_engine.preprocessing import char_ngrams, content_keywords, detect_language, extract_keywords, lexical_tokens
 from ai_engine.ranking import FEATURES, LambdaMART
 from ai_engine.retrieval import BM25Index, FaissIndex, Hit, TfidfIndex, _top, fuse
 
@@ -49,7 +50,7 @@ class SearchOutput:
     total_candidates: int
     results: list[RankedHit]
     timings_ms: dict
-    low_confidence: bool = False   # no word/char overlap with any question: results may be unrelated
+    low_confidence: bool = False   # no lexical evidence, or the top result shares none of the query keywords
 
 
 def grade(q: IndexedQuestion, c: IndexedQuestion) -> int:
@@ -214,14 +215,37 @@ class SearchPipeline:
             score = X[:, FEATURES.index("siamese")] + X[:, FEATURES.index("rrf")]
         else:
             score = self.ranker.predict(X)
+        if stage == "full":
+            m = self._rare_matches(query, cands)
+            if m.any():   # candidates naming more of the rare terms come first; ties keep the ranker order
+                score = score + m * (float(score.max() - score.min()) + 1.0)
         t2 = time.perf_counter()
         order = np.argsort(-score, kind="stable")[:top_k]
         hits = [RankedHit(self.qs[cands[o].doc_idx].id, r + 1, dict(cands[o].scores),
                           float(X[o, FEATURES.index("siamese")]), float(score[o])) for r, o in enumerate(order)]
+        low = not self.has_lexical_evidence(query, exclude) or (stage == "full" and not self._on_topic(query, cands[order[0]]))
         return SearchOutput(query, lang, len(cands), hits,
                             {"features": (t1 - t0) * 1000, "ranking": (t2 - t1) * 1000,
-                             "total": (time.perf_counter() - t0) * 1000},
-                            not self.has_lexical_evidence(query, exclude))
+                             "total": (time.perf_counter() - t0) * 1000}, bool(low))
+
+    # A Latin-script query term found in at most RARE_TERM_DF questions names the topic: a product,
+    # protocol or acronym (xss, mattermost, log4j). The Siamese model never learned terms that arrive
+    # with new questions, so the ranker could bury the only questions that mention them.
+    # Held-out NSURL effect: NDCG@10 -0.0001, MRR unchanged.
+    RARE_TERM_DF = 3
+    _TERM = re.compile(r"^[a-z][a-z0-9+#.-]{2,}$")
+
+    def _on_topic(self, query: str, top) -> bool:
+        """The best result shares at least one of the query's topic words (not just "how", "best", "fix")."""
+        kws = content_keywords(query, 5, self._df, self.size)
+        return not kws or any(k in self._tok[top.doc_idx] for k in kws)
+
+    def _rare_matches(self, query: str, cands) -> np.ndarray:
+        rare = [t for t in set(lexical_tokens(query))
+                if self._TERM.match(t) and 1 <= self._df.get(t, 0) <= self.RARE_TERM_DF]
+        if not rare:
+            return np.zeros(len(cands))
+        return np.array([sum(t in self._tok[c.doc_idx] for t in rare) for c in cands], dtype=float)
 
     # ------------------------------------------------------------------ training
     @classmethod

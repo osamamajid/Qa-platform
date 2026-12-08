@@ -82,7 +82,13 @@ def test_concurrent_cold_starts_migrate_and_seed_once(fresh_db_url, settings):
     [t.start() for t in ts]; [t.join(120) for t in ts]
     assert not errors, errors
     with sa.create_engine(fresh_db_url.replace("postgresql+psycopg", "postgresql+psycopg")).connect() as c:
-        assert c.scalar(sa.text("SELECT count(*) FROM questions")) == 128
+        assert c.scalar(sa.text("SELECT count(*) FROM questions")) == _demo_question_count()
+
+
+def _demo_question_count() -> int:
+    from ai_engine.data import clean, load_dataset
+    from scripts.seed_demo import DEMO
+    return len(clean(load_dataset(DEMO))[0])
 
 
 def test_vercel_entrypoint_exposes_asgi_app(monkeypatch, fresh_db_url, settings):
