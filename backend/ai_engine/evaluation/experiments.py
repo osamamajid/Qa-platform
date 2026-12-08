@@ -82,12 +82,11 @@ def run_all(rows: list[Row], n_folds: int = 5, seed: int = 0, epochs: int = 20, 
                 per_query[key][qi] = _query_metrics(pipes[dense], qi, stage)
         p = pipes[False]
         if pairs:  # held-out pairs: both questions in the test fold (never seen by Siamese or ranker)
-            from ai_engine.preprocessing import semantic_text
             hold = [(a, b, y) for a, b, y in pairs if fold_of[a] == f and fold_of[b] == f]
             feat_cache: dict = {}
             for a, b, y in hold:
                 ta, tb = rows[a].question_title, rows[b].question_title
-                ea, eb = p.encoder.encode([semantic_text(ta), semantic_text(tb)])
+                ea, eb = p.encoder.encode([ta, tb])
                 pair_scores["siamese"].append((f, float(ea @ eb), y))
                 pair_scores["tfidf"].append((f, float(p.tfidf.scores(ta)[b]), y))
                 if a not in feat_cache:  # normal top-50 candidates; b not retrieved → pipeline says "not similar"

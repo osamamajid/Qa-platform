@@ -40,3 +40,34 @@ def test_fuse_rrf_value_and_limit():
     cands = fuse([a, b], limit=4, rrf_k=60)
     assert len(cands) == 4
     assert abs(cands[0].fused - 2 / 61) < 1e-9
+
+
+def test_sparse_bm25_equals_rank_bm25_exactly():
+    import numpy as np
+    from rank_bm25 import BM25Okapi
+    from ai_engine.data import load_dataset
+    from ai_engine.preprocessing import lexical_tokens
+    from pathlib import Path
+    docs = [r.question_title for r in load_dataset(Path(__file__).resolve().parents[3] / "data/raw/demo_topics.json")]
+    ref = BM25Okapi([lexical_tokens(d) or ["∅"] for d in docs])
+    idx = BM25Index(docs)
+    for q in ["كيف احمي السيرفر من DDoS", "firewall firewall ubuntu", "شبكه شبكه", "unknownword", docs[5]]:
+        expect = ref.get_scores(lexical_tokens(q)) if lexical_tokens(q) else np.zeros(len(docs))
+        assert np.allclose(idx.scores(q), expect, atol=1e-9), q
+
+
+def test_scores_computed_once_per_query():
+    from unittest.mock import patch
+    from ai_engine.inference import IndexedQuestion, SearchPipeline
+    from ai_engine.semantic.features import featurize  # noqa: F401
+    import numpy as np
+
+    class Enc:
+        kind = "x"
+        def encode(self, t):
+            return np.ones((len(t), 4), np.float32) / 2
+    p = SearchPipeline(Enc(), None)
+    p.index([IndexedQuestion(i, f"سؤال رقم {i} عن الشبكة") for i in range(30)])
+    with patch.object(type(p.bm25), "scores", side_effect=type(p.bm25).scores, autospec=True) as bm:
+        p.search("سؤال عن الشبكة")
+    assert bm.call_count == 1

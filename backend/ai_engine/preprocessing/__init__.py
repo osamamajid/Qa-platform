@@ -57,6 +57,13 @@ def lexical_tokens(text: str) -> list[str]:
             if w not in STOPWORDS and (len(w) > 1 or _LATIN.match(w))]  # single Latin letters: R, C
 
 
+def light_text(text: str) -> str:
+    """For pretrained transformers (e.g. MiniLM): remove diacritics and tatweel only; keep letters, case
+    and punctuation the model's tokenizer was trained on."""
+    t = _DIACRITICS.sub("", unicodedata.normalize("NFKC", text or ""))
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def semantic_text(text: str) -> str:
     return normalize(text)
 

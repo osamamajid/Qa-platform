@@ -13,10 +13,9 @@ from pathlib import Path
 import numpy as np
 
 from ai_engine.data import Row, hard_negatives
-from ai_engine.preprocessing import char_ngrams, detect_language, extract_keywords, lexical_tokens, semantic_text
+from ai_engine.preprocessing import char_ngrams, detect_language, extract_keywords, lexical_tokens
 from ai_engine.ranking import FEATURES, LambdaMART
-from ai_engine.retrieval import BM25Index, DenseIndex, Hit, TfidfIndex, fuse
-from ai_engine.semantic import HashingSiamese, SbertSiamese
+from ai_engine.retrieval import BM25Index, FaissIndex, Hit, TfidfIndex, _top, fuse
 
 
 @dataclass
@@ -90,13 +89,29 @@ class SearchPipeline:
         if embeddings is not None and all(q.id in embeddings for q in self.qs):
             E = np.stack([embeddings[q.id] for q in self.qs]) if self.qs else np.zeros((0, 1), np.float32)
         else:
-            E = self.encoder.encode([semantic_text(d) for d in docs])
+            E = self.encoder.encode(docs)   # raw text: each encoder normalizes for itself
         self.embed_ms = (time.perf_counter() - t0) * 1000
-        self.dense = DenseIndex(E)
+        self.dense = FaissIndex(E)
         self._tok = [set(lexical_tokens(d)) for d in docs]
         self._chr = [char_ngrams(q.title) for q in self.qs]
         self._df = Counter(t for s in self._tok for t in s)
+        self._lex_cache: dict[str, tuple] = {}
         return self
+
+    def _lex(self, query: str):
+        """BM25 + TF-IDF (word, char) scores for the whole corpus, computed once per query."""
+        hit = self._lex_cache.get(query)
+        if hit is None:
+            tw, tc = self.tfidf.parts(query)
+            hit = (self.bm25.scores(query), tw, tc)
+            if len(self._lex_cache) > 128:
+                self._lex_cache.clear()
+            self._lex_cache[query] = hit
+        return hit
+
+    def _qvec(self, query: str) -> np.ndarray:
+        enc = getattr(self.encoder, "encode_query", None)   # ONNX encoders: LRU-cached
+        return enc(query) if enc else self.encoder.encode([query])[0]
 
     def embeddings(self) -> dict[int, np.ndarray]:
         return {q.id: self.dense.E[i] for i, q in enumerate(self.qs)}
@@ -111,7 +126,8 @@ class SearchPipeline:
     def _candidates(self, query, qvec, exclude, limit, restrict: set | None = None):
         n = self.size
         k = n if restrict is not None else min(n, limit + len(exclude))
-        lists = [self.bm25.search(query, k), self.tfidf.search(query, k)]
+        bm, tw, tc = self._lex(query)
+        lists = [_top(bm, k, "bm25"), _top(0.5 * tw + 0.5 * tc, k, "tfidf")]
         if self.use_dense:
             lists.append(self.dense.search(qvec, k))
         keep = lambda h: self.qs[h.doc_idx].id not in exclude and (restrict is None or self.qs[h.doc_idx].id in restrict)  # noqa: E731
@@ -121,7 +137,8 @@ class SearchPipeline:
     def has_lexical_evidence(self, query: str, exclude: set | None = None) -> bool:
         if not self.size:
             return False
-        bm, tf = self.bm25.scores(query).copy(), self.tfidf.scores(query).copy()
+        bm, tw, tc = self._lex(query)
+        bm, tf = bm.copy(), 0.5 * tw + 0.5 * tc
         for qid in exclude or ():
             if qid in self.pos:
                 bm[self.pos[qid]] = tf[self.pos[qid]] = 0
@@ -131,16 +148,15 @@ class SearchPipeline:
                  restrict_ids: set | None = None, query_language: str | None = None):
         exclude = exclude_ids or set()
         limit = limit or self.candidate_limit
-        qvec = self.encoder.encode([semantic_text(query)])[0] if self.size else None
+        qvec = self._qvec(query) if self.size else None
         cands = self._candidates(query, qvec, exclude, limit, restrict_ids) if self.size else []
         if not cands:
             return np.zeros((0, len(FEATURES))), []
         idx = np.array([c.doc_idx for c in cands])
-        bm = self.bm25.scores(query)
-        tw, tc = self.tfidf.parts(query)
+        bm, tw, tc = self._lex(query)
         ans = self.tf_ans.scores(query)
-        dense_all = self.dense.scores(qvec)
-        sia = dense_all[idx]
+        sia = self.dense.score_ids(qvec, idx)      # Siamese cosine for every candidate (FAISS found only the dense ones)
+        dense_all = dict(zip(idx.tolist(), sia.tolist()))
         sia_rank = np.argsort(np.argsort(-sia)) + 1
         qtok, qchr = set(lexical_tokens(query)), char_ngrams(query)
         qkw = extract_keywords(query, 5, self._df, self.size)
@@ -178,8 +194,8 @@ class SearchPipeline:
         if stage in ("bm25", "tfidf", "siamese_only"):  # experiments A, B, D: single method over full corpus
             if not self.size:
                 return SearchOutput(query, detect_language(query), 0, [], {})
-            s = {"bm25": lambda: self.bm25.scores(query), "tfidf": lambda: self.tfidf.scores(query),
-                 "siamese_only": lambda: self.dense.scores(self.encoder.encode([semantic_text(query)])[0])}[stage]()
+            s = {"bm25": lambda: self._lex(query)[0], "tfidf": lambda: 0.5 * self._lex(query)[1] + 0.5 * self._lex(query)[2],
+                 "siamese_only": lambda: self.dense.scores(self._qvec(query))}[stage]()
             order = [i for i in np.argsort(-s, kind="stable") if self.qs[i].id not in exclude][:top_k]
             hits = [RankedHit(self.qs[i].id, r + 1, {stage: float(s[i])}, float(s[i]) if stage == "siamese_only" else 0.0,
                               float(s[i])) for r, i in enumerate(order)]
@@ -220,6 +236,7 @@ class SearchPipeline:
         sub_bm = BM25Index(texts)
         local = [Row(str(k), t, duplicate_group=rows[i].duplicate_group) for k, (i, t) in enumerate(zip(siamese_ids, texts))]
         negs = hard_negatives(local, sub_bm, n=3)
+        from ai_engine.semantic.torch_models import HashingSiamese, SbertSiamese
         enc = HashingSiamese() if backend == "hashing" else SbertSiamese(sbert_model)
         enc.fit(texts, [rows[i].duplicate_group for i in siamese_ids], epochs=siamese_epochs,
                 hard_negatives=negs, verbose=verbose)
@@ -267,5 +284,10 @@ class SearchPipeline:
         meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
         if meta["features"] != FEATURES:
             raise RuntimeError("Model bundle was trained with a different feature set; retrain it")
-        enc = HashingSiamese.load(d) if meta["backend"] == "hashing" else SbertSiamese.load(d)
+        if meta["backend"].startswith("onnx-"):
+            from ai_engine.semantic.onnx_runtime import load_encoder   # no PyTorch at inference
+            enc = load_encoder(d, meta)
+        else:
+            from ai_engine.semantic.torch_models import HashingSiamese, SbertSiamese
+            enc = HashingSiamese.load(d) if meta["backend"] == "hashing" else SbertSiamese.load(d)
         return cls(enc, LambdaMART.load(d), meta["candidate_limit"], meta["use_dense"], meta["version"])

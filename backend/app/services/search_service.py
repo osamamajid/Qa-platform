@@ -143,7 +143,6 @@ class SearchService:
 
     def _index_into(self, p: SearchPipeline, version: str) -> int:
         """Index current DB content into pipeline p; returns the shared version it reflects."""
-        from ai_engine.preprocessing import semantic_text
         shared = self._shared_version()          # read BEFORE loading so a concurrent write is not missed
         with self.SessionLocal() as db:
             qs = self._load_questions(db)
@@ -152,7 +151,7 @@ class SearchService:
                 .where(QuestionEmbedding.model_version == version))}
             missing = [q for q in qs if q.id not in cached]
             if missing:
-                vecs = p.encoder.encode([semantic_text(f"{q.title} {q.body}".strip()) for q in missing])
+                vecs = p.encoder.encode([f"{q.title} {q.body}".strip() for q in missing])
                 new = {q.id: v for q, v in zip(missing, vecs)}
                 cached.update(new)
                 for qid, v in new.items():

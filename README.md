@@ -4,16 +4,19 @@ A Stack-Overflow-style question & answer platform. When a user asks a question, 
 **10 most relevant existing questions and their answers**, ranked by a real multi-stage pipeline:
 
 ```
-user question → Arabic/English preprocessing
-  → BM25 top-50 ∥ TF-IDF top-50 (∥ Siamese dense top-50) → RRF fusion (deduplicated, scores kept)
-  → Siamese network cosine similarity (shared-weight encoder)
-  → 25-feature vector per candidate
-  → LightGBM LambdaMART (objective=lambdarank, grades 0–3, monotone constraints)
-  → top-10 → questions + accepted / top answers from PostgreSQL
+user question
+  ├─ lexical path:  normalization (alef/ya/ta, stopwords, light stem) → BM25 (precomputed sparse matrix) + TF-IDF (word ⊕ char 2-4) → top-50
+  └─ semantic path: light normalization (diacritics/tatweel only) → Siamese encoder in ONNX INT8 (LRU query cache) → FAISS → top-50
+        ↓ RRF fusion (deduplicated, every source's score and rank kept)
+  50 candidates → Siamese cosine + 25 features (incl. votes, accepted answer, user feedback)
+        ↓ LightGBM LambdaMART (lambdarank, grades 0–3, monotone constraints)
+  top-10 questions + accepted / top answers from PostgreSQL          ≈ 8 ms median on 10.5k questions, 1 CPU thread
 ```
 
-Stack: FastAPI · SQLAlchemy 2 · Alembic · PostgreSQL 16 · Redis · PyTorch · scikit-learn · rank-bm25 ·
-LightGBM · React 18 · TypeScript · Vite · Tailwind · Recharts · Docker Compose · nginx.
+Training, export and evaluation run offline (PyTorch); the API serves ONNX bundles with onnxruntime + FAISS only.
+
+Stack: FastAPI · SQLAlchemy 2 · Alembic · PostgreSQL 16 · Redis · ONNX Runtime · FAISS · scikit-learn/SciPy ·
+LightGBM · PyTorch + sentence-transformers (training only) · React 18 · TypeScript · Vite · Tailwind · Recharts · Docker Compose · nginx.
 
 ## What works (verified in this repo)
 
@@ -23,7 +26,7 @@ LightGBM · React 18 · TypeScript · Vite · Tailwind · Recharts · Docker Com
 - Duplicate check while typing a new question.
 - Admin: dashboard, analytics, search logs, users and roles, dataset upload, model registry, training a candidate model, evaluation, **explicit** activation (never automatic).
 - Experiments A–F, ablation, Arabic vs English breakdown, latency → [`docs/research.md`](docs/research.md).
-- 110 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
+- 122 backend tests (unit + integration on real PostgreSQL and Redis, including multi-worker cases) and 4 frontend tests.
 - Queries with no word or character overlap with any stored question are flagged `low_confidence`, and the UI says the results may be unrelated (a hard cutoff was measured and rejected: it hid real dialect questions).
 - Background training/evaluation jobs report running/done/failed with the error in **Admin → Models**.
 - Every trained bundle stores its own **held-out** NDCG@10/MRR (20% of duplicate groups never seen in training); a model without them cannot be activated.
@@ -109,11 +112,44 @@ docker compose --env-file .env -f deployment/docker-compose.yml restart backend
 
 Production: add `-f deployment/docker-compose.prod.yml` (restart policies, 4 workers, secure cookies, daily `pg_dump` with 7-day retention into `./backups`). Put TLS in front (or terminate it in nginx). The app refuses to start in production with a weak `JWT_SECRET` or `COOKIE_SECURE=false`.
 
+## ONNX + FAISS serving
+
+```bash
+python backend/scripts/export_onnx.py --bundle models/bundles/<version> --extra-data data/raw/nsurl2019_q2q.jsonl
+```
+
+writes `<version>-onnx` and `<version>-onnx-int8` and re-measures each on the same held-out split.
+Measured on demo + NSURL (10,560 questions, 1,538 held-out queries, one CPU thread):
+
+| Bundle | Held-out NDCG@10 | MRR | Median / P95 latency | Encoder size |
+|---|---|---|---|---|
+| PyTorch | 0.836 | 0.836 | 8.1 / 9.6 ms | 32 MB |
+| ONNX float | 0.836 | 0.836 | 7.7 / 11.1 ms | 32 MB |
+| ONNX INT8 | 0.836 | 0.837 | 7.8 / 9.9 ms | 8 MB |
+
+Latency fell from ~25 ms to ~8 ms mainly by turning BM25 into a precomputed sparse matrix (scores identical to
+rank_bm25, checked by a test) and computing each lexical score once per query. INT8 cost no measurable quality here.
+FAISS uses an exact `IndexFlatIP` below 200k questions and HNSW above.
+
+For a pretrained multilingual MiniLM (when Hugging Face is reachable, or with a local copy of the model):
+
+```bash
+python backend/scripts/train.py --backend sbert --sbert-model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+       --extra-data data/raw/nsurl2019_q2q.jsonl          # fine-tunes with MultipleNegativesRankingLoss + hard negatives
+python backend/scripts/export_onnx.py --bundle models/bundles/<that version> --max-len 64 \
+       --extra-data data/raw/nsurl2019_q2q.jsonl          # ONNX + INT8, tokenizer.json, mean pooling, held-out re-measured
+```
+
+The transformer path (tokenizer → ONNX → mean pooling → INT8, offline fine-tuning) is covered by tests using a tiny
+BERT built locally; the real MiniLM has **not** been run in this environment because huggingface.co is blocked here.
+`--max-len 64` rather than 24: Arabic words split into several WordPiece tokens.
+
 ## Models
 
 | Backend | What it is | When |
 |---|---|---|
 | `hashing` (default) | PyTorch Siamese encoder trained from scratch: hashed words/bigrams/char-3-grams → EmbeddingBag → MLP; in-batch contrastive loss + BM25 hard negatives | Works offline |
+| `onnx-hashing` / `onnx-transformer` | The two models above exported to ONNX (float or INT8) for serving without PyTorch | Production |
 | `sbert` | `sentence-transformers` multilingual model (e.g. `paraphrase-multilingual-mpnet-base-v2`, `intfloat/multilingual-e5-base`) fine-tuned with MultipleNegativesRankingLoss | Needs the model files (Hugging Face access or a local path) |
 
 Train with `python scripts/train.py --backend sbert --sbert-model <name or local dir>`, run `scripts/evaluate.py`, then compare and activate from **Admin → Models**.

@@ -1,12 +1,11 @@
 """Administration: dashboard, analytics, model registry, evaluation, activation, moderation, datasets."""
 import logging
 import tempfile
-import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
-from sqlalchemy import case, cast, Date, func, select
+from sqlalchemy import cast, Date, func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_role

@@ -1,0 +1,9 @@
+# Training, export and evaluation (adds PyTorch). Install on top of requirements.txt.
+-r requirements.txt
+torch==2.15.0
+onnx==1.23.2
+transformers==5.27.0
+sentence-transformers==6.3.0
+datasets==5.2.0
+accelerate==1.16.0
+rank-bm25==0.2.2   # only used by tests to check the sparse BM25 is exact

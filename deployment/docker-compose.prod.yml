@@ -6,6 +6,7 @@ services:
   redis:
     restart: always
   backend:
+    build: { args: { WITH_TRAINING: "0" } }   # inference-only image; train on a separate machine
     restart: always
     environment:
       ENVIRONMENT: production

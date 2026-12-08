@@ -14,17 +14,25 @@ flowchart LR
     API --> QA[services/qa_service]
     API --> SS[services/search_service]
     SS --> PIPE[ai_engine.inference.SearchPipeline]
-    PIPE --> PRE[preprocessing] & RET[retrieval: BM25, TF-IDF, Dense, fuse] & SEM[semantic: Siamese] & RANK[ranking: features + LambdaMART]
+    PIPE --> PRE[preprocessing: lexical + light] & RET[retrieval: sparse BM25, TF-IDF, FAISS, RRF] & SEM[semantic: Siamese ONNX INT8] & RANK[ranking: features + LambdaMART]
   end
   QA --> PG[(PostgreSQL)]
   SS --> PG
   SS --> RD[(Redis<br/>cache · rate limits · revoked tokens · index version)]
-  SS --> FS[(models/bundles/&lt;version&gt;<br/>siamese.pt · lambdamart.txt · meta.json)]
+  SS --> FS[(models/bundles/&lt;version&gt;<br/>encoder.int8.onnx · tokenizer.json · lambdamart.txt · meta.json)]
 ```
 
 `ai_engine` has no web or database imports. The app talks to it only through `SearchPipeline`
 (`train`, `load`, `index`, `features`, `search`, `save`). Scripts, tests and the API all use the same code path,
 so training and inference compute features identically.
+
+## Why this design (versus RRF-only)
+
+A two-path design that ends in weighted RRF (lexical ∥ semantic → fixed weights → top-5) is simpler, but it cannot use
+answer quality, votes or user feedback, needs hand-tuned weights, and drops TF-IDF and learning-to-rank. This platform
+keeps the fast parts of that design (ONNX INT8 encoder, FAISS, precomputed sparse BM25, light normalization for the
+encoder, LRU query cache) and adds LambdaMART over 50 fused candidates. On NSURL-2019, LambdaMART added +0.03 NDCG@10
+over Siamese-only reranking (E 0.820 → F 0.850), and the full path still answers in ~8 ms.
 
 ## Search sequence
 
